@@ -46,6 +46,16 @@ func newTestWarpstreamClient(t *testing.T, topic string, numPartitions int32) (*
 		HedgeMinDelay:           10 * time.Millisecond,
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: 10 * time.Second,
+		DirectProducer: KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         2 * time.Second,
+			ProduceRequestTimeoutOverhead: time.Second,
+		},
+		Retry: RetryingProducerConfig{
+			BackoffMin:               50 * time.Millisecond,
+			BackoffMax:               500 * time.Millisecond,
+			RetryThresholdMultiplier: 0.5,
+			MaxAttempts:              16,
+		},
 	}
 
 	c, err := NewWarpstreamClient(cfg, log.NewNopLogger(), prometheus.NewPedanticRegistry())
@@ -371,11 +381,11 @@ type produceClient interface {
 // with -benchmem it gives a per-record CPU and allocation profile.
 func BenchmarkProduce(b *testing.B) {
 	const (
-		topic            = "bench-topic"
-		numPartitions    = int32(500)
-		numBrokers       = 100
-		valueLen         = 1024
-		recordsPerOp     = 100
+		topic         = "bench-topic"
+		numPartitions = int32(500)
+		numBrokers    = 100
+		valueLen      = 1024
+		recordsPerOp  = 100
 	)
 
 	cluster, addr := testkafka.CreateCluster(b, numPartitions, topic, testkafka.WithNumBrokers(numBrokers))

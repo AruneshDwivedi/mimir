@@ -67,7 +67,7 @@ func TestHedger_Produce(t *testing.T) {
 			}},
 		}
 	}
-	successResp := func(_ int32, _ *kmsg.ProduceRequest) *kmsg.ProduceResponse {
+	successResp := func(_ int32, _ *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) {
 		return &kmsg.ProduceResponse{
 			Topics: []kmsg.ProduceResponseTopic{{
 				Topic: topic,
@@ -75,7 +75,7 @@ func TestHedger_Produce(t *testing.T) {
 					{Partition: partition, ErrorCode: 0, BaseOffset: 42},
 				},
 			}},
-		}
+		}, nil
 	}
 
 	t.Run("no hedge decision: only primary is called", func(t *testing.T) {
@@ -201,7 +201,7 @@ func TestHedger_Produce(t *testing.T) {
 			},
 		}
 		producer := newMockDirectProducer()
-		producer.respFn = func(nodeID int32, req *kmsg.ProduceRequest) *kmsg.ProduceResponse {
+		producer.respFn = func(nodeID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) {
 			// Each secondary returns its own subset.
 			var part int32
 			var offset int64
@@ -216,7 +216,7 @@ func TestHedger_Produce(t *testing.T) {
 				Partitions: []kmsg.ProduceResponseTopicPartition{
 					{Partition: part, ErrorCode: 0, BaseOffset: offset},
 				},
-			}}}
+			}}}, nil
 		}
 		producer.errs[primaryID] = errors.New("primary failed")
 

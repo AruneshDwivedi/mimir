@@ -3,6 +3,8 @@
 package warpstreamclient
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -18,8 +20,10 @@ type metrics struct {
 	lingerFlushesTotal prometheus.Counter
 	lingerBufferBytes  prometheus.Gauge
 
-	produceRequestsTotal       prometheus.Counter
-	produceRequestsFailedTotal *prometheus.CounterVec
+	produceRequestsTotal                   prometheus.Counter
+	produceRequestsFailedTotal             *prometheus.CounterVec
+	produceRequestsRetriedTotal            *prometheus.CounterVec
+	produceRequestsAttemptsBeforeSucceeded prometheus.Histogram
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
@@ -46,11 +50,22 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		}),
 		produceRequestsTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "produce_requests_total",
-			Help: "Total number of produce requests attempted.",
+			Help: "Total number of Produce requests issued to a Warpstream agent. Each retry counts as a separate request.",
 		}),
 		produceRequestsFailedTotal: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 			Name: "produce_requests_failed_total",
-			Help: "Total number of produce requests that failed, by failure reason.",
+			Help: "Total number of Produce requests issued to a Warpstream agent that failed, by failure reason.",
 		}, []string{"reason"}),
+		produceRequestsRetriedTotal: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+			Name: "produce_requests_retried_total",
+			Help: "Total number of Produce request retries the retry layer issued, by reason (the failure that triggered the retry).",
+		}, []string{"reason"}),
+		produceRequestsAttemptsBeforeSucceeded: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
+			Name:                            "produce_requests_attempts_before_succeeded",
+			Help:                            "Number of Produce attempts a successful request took (1 = succeeded on first try, N = succeeded after N-1 retries). Only successful requests are recorded.",
+			NativeHistogramBucketFactor:     1.1,
+			NativeHistogramMaxBucketNumber:  100,
+			NativeHistogramMinResetDuration: time.Hour,
+		}),
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // completion fans-in N independent results into a single done callback that
@@ -22,8 +23,12 @@ type completion struct {
 	doneOnce       sync.Once
 	done           func(error)
 
-	// stopCtxWatch detaches the AfterFunc registered against ctx.
-	stopCtxWatch func() bool
+	// stopCtxWatch detaches the AfterFunc registered against ctx. Held in an
+	// atomic.Pointer because if ctx is already canceled when newCompletion is
+	// called, context.AfterFunc fires the callback in its own goroutine that
+	// can run before AfterFunc returns — so the callback (which calls
+	// stopCtxWatch) must read a value that may not yet be assigned.
+	stopCtxWatch atomic.Pointer[func() bool]
 
 	// firstErr holds the first non-nil error reported, set via CompareAndSwap
 	// so the first writer wins.
@@ -33,9 +38,10 @@ type completion struct {
 func newCompletion(ctx context.Context, pending int32, done func(error)) *completion {
 	c := &completion{done: done}
 	c.pendingResults.Store(pending)
-	c.stopCtxWatch = context.AfterFunc(ctx, func() {
+	stop := context.AfterFunc(ctx, func() {
 		c.notifyDone(ctx.Err())
 	})
+	c.stopCtxWatch.Store(&stop)
 	return c
 }
 
@@ -57,6 +63,23 @@ func (c *completion) reportResult(err error) {
 
 // notifyDone delivers err to done at most once and detaches the ctx watcher.
 func (c *completion) notifyDone(err error) {
-	c.stopCtxWatch()
+	if stop := c.stopCtxWatch.Load(); stop != nil {
+		(*stop)()
+	}
 	c.doneOnce.Do(func() { c.done(err) })
+}
+
+// sleep waits for d or returns false if ctx ends first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

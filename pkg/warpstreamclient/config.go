@@ -5,6 +5,7 @@ package warpstreamclient
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -28,6 +29,13 @@ type Config struct {
 	// Producer settings.
 	Linger        time.Duration
 	MaxBatchBytes int32
+
+	// DirectProducer holds the per-attempt timing enforced at the kgo
+	// boundary by KafkaDirectProducer.
+	DirectProducer KafkaDirectProducerConfig
+
+	// Retry holds the retry behaviour layered on top of DirectProducer.
+	Retry RetryingProducerConfig
 
 	// HedgeSlowMultiplier triggers hedging when an agent's window-average
 	// latency exceeds the cluster baseline multiplied by this value. Must be >= 1.
@@ -104,6 +112,12 @@ func (c *Config) Validate() error {
 	}
 	if c.MetadataRefreshInterval <= 0 {
 		return errors.New("metadata refresh interval must be positive")
+	}
+	if err := c.DirectProducer.Validate(); err != nil {
+		return fmt.Errorf("direct producer: %w", err)
+	}
+	if err := c.Retry.Validate(); err != nil {
+		return fmt.Errorf("retry: %w", err)
 	}
 	return nil
 }

@@ -63,9 +63,9 @@ type AgentRecordBuffer struct {
 	bufferedFlushTimer     *time.Timer
 	closed                 bool
 
-	flushWG sync.WaitGroup
-	ctx     context.Context
-	cancel  context.CancelFunc
+	flushWG        sync.WaitGroup
+	flushCtx       context.Context
+	cancelFlushCtx context.CancelFunc
 }
 
 // NewAgentRecordBuffer returns a buffer for records destined to nodeID.
@@ -73,13 +73,13 @@ type AgentRecordBuffer struct {
 func NewAgentRecordBuffer(nodeID int32, linger time.Duration, maxBatchBytes int32, flush FlushFunc, m *metrics) *AgentRecordBuffer {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &AgentRecordBuffer{
-		nodeID:        nodeID,
-		linger:        linger,
-		maxBatchBytes: maxBatchBytes,
-		flush:         flush,
-		metrics:       m,
-		ctx:           ctx,
-		cancel:        cancel,
+		nodeID:         nodeID,
+		linger:         linger,
+		maxBatchBytes:  maxBatchBytes,
+		flush:          flush,
+		metrics:        m,
+		flushCtx:       ctx,
+		cancelFlushCtx: cancel,
 	}
 }
 
@@ -159,7 +159,7 @@ func (a *AgentRecordBuffer) Close() {
 	a.mu.Unlock()
 
 	a.flushWG.Wait()
-	a.cancel()
+	a.cancelFlushCtx()
 }
 
 // timerFlush is invoked by the linger timer.
@@ -194,7 +194,7 @@ func (a *AgentRecordBuffer) startFlushLocked() {
 	go func() {
 		defer a.flushWG.Done()
 		ack := make(chan error, 1)
-		a.flush(a.ctx, a.nodeID, records, func(err error) { ack <- err })
+		a.flush(a.flushCtx, a.nodeID, records, func(err error) { ack <- err })
 		err := <-ack
 		for _, flushDone := range callbacks {
 			flushDone(err)

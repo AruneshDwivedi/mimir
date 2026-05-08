@@ -53,9 +53,29 @@ const (
 	minFilledBuckets = 3
 )
 
+// AgentStatsReader is the read-only subset of AgentStatsTracker. Components
+// that consume per-agent / cluster-wide stats but never write them (Hedger,
+// RetryingProducer) take this narrower interface to keep concerns separated.
+type AgentStatsReader interface {
+	// AgentStats returns the agent's stats over the current observation
+	// window. Returns false when the agent has not yet collected requests
+	// spread across enough time buckets to be representative.
+	AgentStats(now time.Time, nodeID int32) (AgentStats, bool)
+
+	// ClusterStats returns the cluster-wide stats view. slowMultiplier scales
+	// the baseline latency into the slow threshold; faultyThreshold is the
+	// absolute error-rate threshold above which an agent is considered faulty.
+	// Returns false when fewer than a quorum of qualifying agents have
+	// reported data — without enough agents the cluster view would not be
+	// statistically meaningful.
+	ClusterStats(now time.Time, slowMultiplier float64, faultyThreshold float64) (ClusterStats, bool)
+}
+
 // AgentStatsTracker is implemented by components that track per-agent and
 // cluster-wide request stats (latency and error rate).
 type AgentStatsTracker interface {
+	AgentStatsReader
+
 	// TrackAgentRequest records the outcome of one request for nodeID: the
 	// observed latency and whether the call errored. Errored requests
 	// contribute only to the error rate; the latency stat is computed
@@ -69,19 +89,6 @@ type AgentStatsTracker interface {
 
 	// PurgeAgents removes all tracked state for the given NodeIDs.
 	PurgeAgents(nodeIDs []int32)
-
-	// AgentStats returns the agent's stats over the current observation
-	// window. Returns false when the agent has not yet collected requests
-	// spread across enough time buckets to be representative.
-	AgentStats(now time.Time, nodeID int32) (AgentStats, bool)
-
-	// ClusterStats returns the cluster-wide stats view. slowMultiplier scales
-	// the baseline latency into the slow threshold; faultyThreshold is the
-	// absolute error-rate threshold above which an agent is considered faulty.
-	// Returns false when fewer than a quorum of qualifying agents have
-	// reported data — without enough agents the cluster view would not be
-	// statistically meaningful.
-	ClusterStats(now time.Time, slowMultiplier float64, faultyThreshold float64) (ClusterStats, bool)
 }
 
 // AgentStats summarises one agent's observations over the current window.

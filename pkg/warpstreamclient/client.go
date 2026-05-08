@@ -110,8 +110,12 @@ func NewWarpstreamClient(cfg Config, logger log.Logger, reg prometheus.Registere
 	innerTracker := NewAverageAgentStatsTracker()
 	tracker := NewCachedAgentStatsTracker(innerTracker, cfg.ClusterStatsTTL)
 
-	directProducer := NewKafkaDirectProducer(kgoClient)
-	trackingProducer := NewTrackingProducer(directProducer, tracker)
+	directProducer := NewKafkaDirectProducer(kgoClient, cfg.DirectProducer, m)
+	retryingProducer := NewRetryingProducer(directProducer, tracker, cfg.Retry, m)
+	// Tracker observes the *outer* per-leg outcome (post-retry) so the
+	// per-agent stats reflect effective quality including retry-needing
+	// flakiness, which is what the hedger should react to.
+	trackingProducer := NewTrackingProducer(retryingProducer, tracker)
 
 	hedgerCfg := HedgerConfig{
 		SlowMultiplier:    cfg.HedgeSlowMultiplier,
@@ -225,6 +229,12 @@ func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, records
 		return
 	}
 
+	// Wraps ctx with WriteTimeout so the hedger + retry layer below have a
+	// well-defined wall-clock budget anchored at flush time (not at the records'
+	// app-supplied timestamps).
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
+	defer cancel()
+
 	resp, err := c.hedger.Produce(ctx, nodeID, req)
 	if err != nil {
 		done(err)
@@ -276,6 +286,12 @@ func newKgoClient(cfg Config) (*kgo.Client, error) {
 		// produce path is enforced one level up.
 		kgo.MaxBufferedRecords(math.MaxInt),
 		kgo.MaxBufferedBytes(0),
+
+		// Treat first-read EOF as retryable. By default kgo classifies it as
+		// likely SASL/TLS misconfig and refuses to retry; we know our config
+		// (long-lived produce-only client, validated at startup) so the
+		// "busy broker drops the connection" interpretation applies — retry.
+		kgo.AlwaysRetryEOF(),
 
 		// Mirror the warpstream-side producer settings so direct Produce calls
 		// on the embedded kgo.Client (e.g. benchmarks, tests) honour the same

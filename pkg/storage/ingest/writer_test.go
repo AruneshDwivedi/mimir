@@ -443,17 +443,18 @@ func testWriter_WriteSync(t *testing.T, backend string) {
 
 	t.Run("should return an error and stop retrying sending a record once the write timeout expires", func(t *testing.T) {
 		t.Parallel()
-		if backend != KafkaBackendKafka {
-			t.Skipf("test asserts kgo's RecordRetries + RecordDeliveryTimeout error path, kafka-backend only")
-		}
 
 		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
 		kafkaCfg := createTestKafkaConfigForBackend(backend, clusterAddr, topicName)
 		writer, reg := createTestWriter(t, kafkaCfg)
 
 		cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
-			// Keep failing every request.
+			// Keep failing every request. Sleep per attempt so the retry loop is
+			// gated by WriteTimeout rather than by the warpstream client's
+			// MaxAttempts cap (which would otherwise exit in a few hundred ms
+			// against kfake's near-instant error responses).
 			cluster.KeepControl()
+			time.Sleep(kafkaCfg.WriteTimeout / 4)
 			return nil, errors.New("mock error"), true
 		})
 
@@ -478,11 +479,11 @@ func testWriter_WriteSync(t *testing.T, backend string) {
 			"cortex_ingest_storage_writer_produce_records_failed_total"))
 	})
 
-	// This test documents how the Kafka client works. It's not what we ideally want, but it's how it works.
-	t.Run("should fail all buffered records and close the connection on timeout while waiting for Produce response", func(t *testing.T) {
+	// This test documents how the franz-go Kafka client works (cascading failures). It's not what we ideally want, but it's how it works.
+	t.Run("should fail all buffered records and close the connection on timeout while waiting for Produce response (franz-go client)", func(t *testing.T) {
 		t.Parallel()
 		if backend != KafkaBackendKafka {
-			t.Skipf("test asserts kgo's RecordDeliveryTimeout error path, kafka-backend only")
+			t.Skipf("franz-go client specific behaviour")
 		}
 
 		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
@@ -525,7 +526,7 @@ func testWriter_WriteSync(t *testing.T, backend string) {
 			assert.InDelta(t, expectedElapsedTime, elapsedTime, float64(time.Second))
 		})
 
-		// The 2nd request is fired while the 1st is still executing, but will fail anyone because the previous
+		// The 2nd request is fired while the 1st is still executing, but will fail anyway because the previous
 		// failure causes all subsequent buffered records to fail too.
 		runAsync(&wg, func() {
 			<-firstRequestReceived
@@ -545,6 +546,67 @@ func testWriter_WriteSync(t *testing.T, backend string) {
 		})
 
 		wg.Wait()
+	})
+
+	// This test documents how the Warpstream client works (NO cascading failures).
+	t.Run("should not cascade a flush timeout to other buffered records (warpstream client)", func(t *testing.T) {
+		t.Parallel()
+		if backend != KafkaBackendWarpstream {
+			t.Skipf("Warpstream client specific behaviour")
+		}
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+		kafkaCfg := createTestKafkaConfigForBackend(backend, clusterAddr, topicName)
+		writer, _ := createTestWriter(t, kafkaCfg)
+
+		var (
+			firstRequest         = atomic.NewBool(true)
+			firstRequestReceived = make(chan struct{})
+			firstRequestDone     = make(chan struct{})
+			wg                   = sync.WaitGroup{}
+		)
+
+		cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+			if firstRequest.CompareAndSwap(true, false) {
+				close(firstRequestReceived)
+				// Hold the first Produce past the client's flush deadline so
+				// it surfaces as kgo.ErrRecordTimeout from WriteSync().
+				time.Sleep(kafkaCfg.WriteTimeout + writerRequestTimeoutOverhead + time.Second)
+				close(firstRequestDone)
+				return nil, nil, false
+			}
+			// Subsequent Produce requests are answered normally by kfake.
+			return nil, nil, false
+		})
+
+		// 1st request: timed out by the warpstream client.
+		runAsync(&wg, func() {
+			startTime := time.Now()
+			err := writer.WriteSync(ctx, topicName, partitionID, tenantID, &mimirpb.WriteRequest{Timeseries: series1, Metadata: nil, Source: mimirpb.API})
+			require.ErrorIs(t, err, kgo.ErrRecordTimeout)
+
+			assert.InDelta(t, kafkaCfg.WriteTimeout, time.Since(startTime), float64(time.Second),
+				"first WriteSync should fail close to WriteTimeout once the client gives up on the slow agent")
+		})
+
+		// 2nd request: arrives mid-flight; the warpstream client must not
+		// fail it just because the first batch is timing out. It should
+		// land on its own Produce request and succeed.
+		runAsync(&wg, func() {
+			<-firstRequestReceived
+			delay := 500 * time.Millisecond
+			time.Sleep(kafkaCfg.WriteTimeout - delay)
+
+			err := writer.WriteSync(ctx, topicName, partitionID, tenantID, &mimirpb.WriteRequest{Timeseries: series2, Metadata: nil, Source: mimirpb.API})
+			assert.NoError(t, err,
+				"second WriteSync should succeed even though an earlier batch timed out — no cascade")
+		})
+
+		wg.Wait()
+		// Avoid a goroutine leak: the cluster handler is still asleep on
+		// the slow first Produce; wait for it to return before t.Cleanup
+		// tears the cluster down.
+		<-firstRequestDone
 	})
 
 	t.Run("should return error if the WriteRequest contains a timeseries which is larger than the maximum allowed record data size", func(t *testing.T) {
@@ -640,9 +702,6 @@ func testWriter_WriteSync(t *testing.T, backend string) {
 
 	t.Run("should not block the WriteSync() because Kafka buffer is full", func(t *testing.T) {
 		t.Parallel()
-		if backend != KafkaBackendKafka {
-			t.Skipf("test asserts kgo's buffered-bytes-full error path, kafka-backend only")
-		}
 
 		createWriteRequest := func() *mimirpb.WriteRequest {
 			return &mimirpb.WriteRequest{Timeseries: series1, Metadata: nil, Source: mimirpb.API}

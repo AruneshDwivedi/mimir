@@ -45,7 +45,7 @@ type HedgerConfig struct {
 // The decision to actually hedge is dynamic, not unconditional. Issuing a
 // duplicate request always costs cluster CPU and bandwidth; doing it on
 // every request would multiply load by 2× even when the cluster is healthy.
-// The hedger consults the AgentStatsTracker for two signals:
+// The hedger consults the AgentStatsReader for two signals:
 //
 //   - Per-agent latency vs. cluster baseline (SlowMultiplier).
 //   - Per-agent error rate vs. configured floor (FaultyThreshold).
@@ -78,16 +78,16 @@ type HedgerConfig struct {
 // the discarded ones, contributes to the rolling latency/error window.
 type Hedger struct {
 	inner    DirectProducer
-	tracker  AgentStatsTracker
+	tracker  AgentStatsReader
 	strategy PartitionAssignmentStrategy
 	cfg      HedgerConfig
 	metrics  *metrics
 }
 
-// NewHedger wraps inner with dynamic hedging. tracker is read-only here —
-// per-leg observations must already be recorded by a TrackingProducer
+// NewHedger wraps inner with dynamic hedging. tracker provides read-only
+// stats; per-leg observations must already be recorded by a TrackingProducer
 // inside inner.
-func NewHedger(inner DirectProducer, tracker AgentStatsTracker, strategy PartitionAssignmentStrategy, cfg HedgerConfig, m *metrics) *Hedger {
+func NewHedger(inner DirectProducer, tracker AgentStatsReader, strategy PartitionAssignmentStrategy, cfg HedgerConfig, m *metrics) *Hedger {
 	return &Hedger{
 		inner:    inner,
 		tracker:  tracker,

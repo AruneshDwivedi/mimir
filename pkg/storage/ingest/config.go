@@ -203,7 +203,7 @@ func (cfg *KafkaConfig) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) 
 	f.Float64Var(&cfg.WarpstreamHedgeMaxSlowFraction, prefix+"warpstream-hedge-max-slow-fraction", 0.3, "Suppress hedging when more than this fraction of agents are slow (cluster-wide issue). Only applies when "+prefix+"backend=warpstream.")
 	f.Float64Var(&cfg.WarpstreamHedgeFaultyThreshold, prefix+"warpstream-hedge-faulty-threshold", 0.05, "Mark an agent as faulty when its observed error rate exceeds this fraction. Only applies when "+prefix+"backend=warpstream.")
 	f.Float64Var(&cfg.WarpstreamHedgeMaxFaultyFraction, prefix+"warpstream-hedge-max-faulty-fraction", 0.3, "Suppress hedging when more than this fraction of agents are faulty (cluster-wide issue). Only applies when "+prefix+"backend=warpstream.")
-	f.DurationVar(&cfg.WarpstreamHedgeMinDelay, prefix+"warpstream-hedge-min-delay", 10*time.Millisecond, "Floor on the dynamically-computed hedge delay. Only applies when "+prefix+"backend=warpstream.")
+	f.DurationVar(&cfg.WarpstreamHedgeMinDelay, prefix+"warpstream-hedge-min-delay", time.Second, "Floor on the dynamically-computed hedge delay. Only applies when "+prefix+"backend=warpstream.")
 
 	f.StringVar(&cfg.Topic, prefix+"topic", "", "The Kafka topic name.")
 	f.StringVar(&cfg.ClientID, prefix+"client-id", "", "The Kafka client ID.")
@@ -350,6 +350,19 @@ func (cfg *KafkaConfig) ToWarpstreamClientConfig() (warpstreamclient.Config, err
 		HedgeMinDelay:           cfg.WarpstreamHedgeMinDelay,
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: defaultMetadataRefreshInterval,
+		DirectProducer: warpstreamclient.KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         cfg.WriteTimeout,
+			ProduceRequestTimeoutOverhead: writerRequestTimeoutOverhead,
+		},
+		// Retry knobs are intentionally not exposed as flags: the retry budget
+		// is governed primarily by the outer WriteTimeout, with MaxAttempts as
+		// a safety cap. Surfacing more knobs has no operational payoff today.
+		Retry: warpstreamclient.RetryingProducerConfig{
+			BackoffMin:               50 * time.Millisecond,
+			BackoffMax:               500 * time.Millisecond,
+			RetryThresholdMultiplier: 0.5,
+			MaxAttempts:              3,
+		},
 	}
 	if cfg.TLSEnabled {
 		tlsConfig, err := cfg.TLS.GetTLSConfig()

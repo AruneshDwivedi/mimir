@@ -21,8 +21,8 @@ type recordedTrack struct {
 }
 
 type recordingTracker struct {
-	mu     sync.Mutex
-	calls  []recordedTrack
+	mu    sync.Mutex
+	calls []recordedTrack
 	noopAgentStatsTracker
 }
 
@@ -78,7 +78,7 @@ func TestTrackingProducer_Produce(t *testing.T) {
 	t.Run("forwards inner response unchanged", func(t *testing.T) {
 		inner := newMockDirectProducer()
 		want := kmsg.NewPtrProduceResponse()
-		inner.respFn = func(int32, *kmsg.ProduceRequest) *kmsg.ProduceResponse { return want }
+		inner.respFn = func(int32, *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) { return want, nil }
 		tp := NewTrackingProducer(inner, &recordingTracker{})
 
 		got, err := tp.Produce(context.Background(), 1, &kmsg.ProduceRequest{})

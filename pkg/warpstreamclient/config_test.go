@@ -24,6 +24,16 @@ func TestConfig_Validate(t *testing.T) {
 		HedgeMinDelay:           10 * time.Millisecond,
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: 10 * time.Second,
+		DirectProducer: KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         2 * time.Second,
+			ProduceRequestTimeoutOverhead: time.Second,
+		},
+		Retry: RetryingProducerConfig{
+			BackoffMin:               50 * time.Millisecond,
+			BackoffMax:               500 * time.Millisecond,
+			RetryThresholdMultiplier: 0.5,
+			MaxAttempts:              16,
+		},
 	}
 
 	tests := map[string]struct {
