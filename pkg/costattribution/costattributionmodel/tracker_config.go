@@ -18,10 +18,17 @@ type TrackerConfig struct {
 // TrackerConfigs is a map of tracker name to TrackerConfig.
 type TrackerConfigs map[string]TrackerConfig
 
+// ReservedTrackerName is the name used by the legacy cost attribution configuration.
+// Additional trackers may not use this name.
+const ReservedTrackerName = "cost-attribution"
+
 func (tc TrackerConfigs) Validate() error {
 	for name, cfg := range tc {
 		if name == "" {
 			return fmt.Errorf("cost attribution tracker name must not be empty")
+		}
+		if name == ReservedTrackerName {
+			return fmt.Errorf("cost attribution tracker name %q is reserved for the legacy configuration", ReservedTrackerName)
 		}
 		if !model.LabelValue(name).IsValid() {
 			return fmt.Errorf("invalid cost attribution tracker name: %q", name)

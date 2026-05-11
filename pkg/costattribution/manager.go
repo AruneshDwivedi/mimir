@@ -24,12 +24,14 @@ const (
 	trackerLabel        = "tracker"
 	tenantLabel         = "tenant"
 	reasonLabel         = "reason"
-	defaultTrackerName  = "cost-attribution"
 	missingValue        = "__missing__"
 	overflowValue       = "__overflow__"
 	activeSeriesTracker = "active-series"
 	samplesTracker      = "samples"
 )
+
+// defaultTrackerName is the name used for the legacy single-tracker config.
+const defaultTrackerName = costattributionmodel.ReservedTrackerName
 
 // resolvedTrackerConfig is a TrackerConfig with all defaults filled in.
 type resolvedTrackerConfig struct {
@@ -477,7 +479,7 @@ func (m *Manager) purgeInactiveAttributionsUntil(now time.Time) {
 
 	// Collect all userIDs that have trackers.
 	m.stmtx.RLock()
-	userIDs := make(map[string]struct{}, len(m.sampleTrackersByUserID)+len(m.activeTrackersByUserID))
+	userIDs := make(map[string]struct{}, len(m.sampleTrackersByUserID))
 	for userID := range m.sampleTrackersByUserID {
 		userIDs[userID] = struct{}{}
 	}
