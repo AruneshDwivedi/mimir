@@ -230,14 +230,21 @@ func TestParseProduceResponse(t *testing.T) {
 		wantErr error
 	}{
 		"all partitions success": {
-			resp: makeProduceResponse(0, 0),
+			resp: makeProduceResponse(0, 0, makeProduceResponseTopic("t",
+				makeProduceResponseTopicPartition(0, kerrNoError),
+			)),
 		},
 		"one partition error": {
-			resp:    makeProduceResponse(int16(kerr.UnknownTopicOrPartition.Code), 0),
+			resp: makeProduceResponse(0, 0, makeProduceResponseTopic("t",
+				makeProduceResponseTopicPartition(0, kerr.UnknownTopicOrPartition.Code),
+			)),
 			wantErr: kerr.UnknownTopicOrPartition,
 		},
 		"multiple topics, error in second": {
-			resp:    makeProduceResponseMultiTopic(0, int16(kerr.MessageTooLarge.Code)),
+			resp: makeProduceResponse(0, 0,
+				makeProduceResponseTopic("t1", makeProduceResponseTopicPartition(0, kerrNoError)),
+				makeProduceResponseTopic("t2", makeProduceResponseTopicPartition(0, kerr.MessageTooLarge.Code)),
+			),
 			wantErr: kerr.MessageTooLarge,
 		},
 		"zero topics": {
@@ -318,8 +325,7 @@ func TestRecordBatchEstimateBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			estimate := recordBatchEstimateBytes(tc.rec)
 			actual := actualUncompressedBatchWireSize(tc.rec)
-			assert.Equal(t, actual, estimate,
-				"estimate must match the uncompressed on-wire size produced by kmsg.RecordBatch.AppendTo")
+			assert.Equal(t, actual, estimate)
 		})
 	}
 }
@@ -384,7 +390,11 @@ func BenchmarkBuildProduceRequest(b *testing.B) {
 }
 
 func BenchmarkParseProduceResponse(b *testing.B) {
-	resp := makeProduceResponseLarge(100)
+	parts := make([]kmsg.ProduceResponseTopicPartition, 100)
+	for i := range parts {
+		parts[i] = makeProduceResponseTopicPartition(int32(i), kerrNoError)
+	}
+	resp := makeProduceResponse(0, 0, makeProduceResponseTopic("t", parts...))
 	b.ResetTimer()
 	b.ReportAllocs()
 	for range b.N {
@@ -452,32 +462,24 @@ func makeBenchRecords(count, valueSize int) []*kgo.Record {
 	return records
 }
 
-func makeProduceResponse(errorCode int16, partition int32) *kmsg.ProduceResponse {
+func makeProduceResponse(version int16, throttle int32, topics ...kmsg.ProduceResponseTopic) *kmsg.ProduceResponse {
 	return &kmsg.ProduceResponse{
-		Topics: []kmsg.ProduceResponseTopic{{
-			Topic: "t",
-			Partitions: []kmsg.ProduceResponseTopicPartition{
-				{Partition: partition, ErrorCode: errorCode},
-			},
-		}},
+		Version:        version,
+		ThrottleMillis: throttle,
+		Topics:         topics,
 	}
 }
 
-func makeProduceResponseMultiTopic(errCode1, errCode2 int16) *kmsg.ProduceResponse {
-	return &kmsg.ProduceResponse{
-		Topics: []kmsg.ProduceResponseTopic{
-			{Topic: "t1", Partitions: []kmsg.ProduceResponseTopicPartition{{ErrorCode: errCode1}}},
-			{Topic: "t2", Partitions: []kmsg.ProduceResponseTopicPartition{{ErrorCode: errCode2}}},
-		},
+func makeProduceResponseTopic(topic string, parts ...kmsg.ProduceResponseTopicPartition) kmsg.ProduceResponseTopic {
+	return kmsg.ProduceResponseTopic{
+		Topic:      topic,
+		Partitions: parts,
 	}
 }
 
-func makeProduceResponseLarge(partitionCount int) *kmsg.ProduceResponse {
-	parts := make([]kmsg.ProduceResponseTopicPartition, partitionCount)
-	for i := range parts {
-		parts[i] = kmsg.ProduceResponseTopicPartition{Partition: int32(i)}
-	}
-	return &kmsg.ProduceResponse{
-		Topics: []kmsg.ProduceResponseTopic{{Topic: "t", Partitions: parts}},
+func makeProduceResponseTopicPartition(partition int32, errorCode int16) kmsg.ProduceResponseTopicPartition {
+	return kmsg.ProduceResponseTopicPartition{
+		Partition: partition,
+		ErrorCode: errorCode,
 	}
 }

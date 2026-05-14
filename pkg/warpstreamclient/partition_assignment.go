@@ -14,41 +14,69 @@ type topicPartition struct {
 	partition int32
 }
 
-// PartitionAssignmentStrategy maps a partition to a primary agent (used for
-// normal routing) and a secondary agent (used for hedging).
+// AgentState describes the health of a Agent as understood by the
+// strategy.
+type AgentState int
+
+const (
+	// AgentStateHealthy indicates the agent has no recent failure signal.
+	AgentStateHealthy AgentState = iota
+
+	// AgentStateDemoted indicates the agent has been demoted because of
+	// recent failures. The strategy only emits a AgentStateDemoted in the
+	// primary slot when it has *intentionally* chosen to send traffic to
+	// the demoted agent — a probe to observe whether the agent has
+	// recovered. The Demoter rate-limits these probes per agent (see
+	// DemoterConfig.ProbeInterval); the Hedger reads the state on the
+	// primary slot to know it should fire the fallback immediately
+	// rather than waiting for the hedge delay.
+	AgentStateDemoted
+)
+
+// Agent is one routing option for a (topic, partition) produced by the
+// PartitionAssignmentStrategy. NodeID identifies the agent; State reports
+// how the strategy classifies its current health.
+type Agent struct {
+	NodeID int32
+	State  AgentState
+}
+
+// cloneWithState returns a copy of a with State overridden.
+func (a Agent) cloneWithState(state AgentState) Agent {
+	a.State = state
+	return a
+}
+
+// PartitionAssignmentStrategy maps a partition to an ordered list of
+// candidate agents. The first candidate is the primary (used for normal
+// routing); the rest are deterministic alternates used for hedging.
 //
-// The "secondary" concept is the half of the design that needs justifying.
-// In vanilla Kafka, a partition has exactly one leader and clients route
-// strictly to it; "secondary" makes no sense. With Warpstream, every agent
-// can serve every partition, but secondary selection is far from free: each
-// agent that accepts records for a partition writes its own segment file
-// to object storage, and Warpstream's control-plane RSM has to track every
-// (partition → segment) mapping it produces. If every client process
-// picked a random secondary on every hedge, records for a single partition
-// would be scattered across as many segment files as there are agents —
-// inflating object-storage write amplification, fanning out fetch-side
-// reads across many small segments, and bloating the control-plane state
-// the RSM has to keep consistent.
+// The "secondary" concept (and the general "candidate" list) is the
+// half of the design that needs justifying. In vanilla Kafka, a partition
+// has exactly one leader and clients route strictly to it; alternates make
+// no sense. With Warpstream, every agent can serve every partition, but
+// secondary selection is far from free: each agent that accepts records
+// for a partition writes its own segment file to object storage, and
+// Warpstream's control-plane RSM has to track every (partition → segment)
+// mapping it produces. If every client process picked a random secondary
+// on every hedge, records for a single partition would be scattered
+// across as many segment files as there are agents — inflating
+// object-storage write amplification, fanning out fetch-side reads across
+// many small segments, and bloating the control-plane state the RSM has
+// to keep consistent.
 //
 // Determinism contains the blast radius. Hedge traffic for a given
 // partition lands on the *same* alternate agent across every Kafka client
 // instance, so the per-partition footprint stays at "one primary segment
-// stream + one secondary segment stream" rather than fanning out across
-// the whole pool. The implementation hashes (topic, partition) over the
-// sorted agent list (minus the primary): all clients with the same
-// Metadata view compute the same secondary, and as agents come and go
-// secondaries only shift for the partitions actually affected.
-//
-// Both methods share the (topic, partition) signature so a method value
-// can be handed off as a generic AgentResolver to RecordBuffer.
+// stream + one secondary segment stream + ..." rather than fanning out
+// across the whole pool. All clients with the same Metadata view compute the
+// same candidate order, and as agents come and go orderings only shift for
+// the partitions actually affected.
 type PartitionAssignmentStrategy interface {
-	// Primary returns the Kafka NodeID designated as partition leader by Metadata.
-	// Returns (0, false) if the partition has no known leader.
-	Primary(topic string, partition int32) (nodeID int32, ok bool)
-
-	// Secondary returns a deterministic alternate NodeID for hedging.
-	// Returns (0, false) if no secondary is available.
-	Secondary(topic string, partition int32) (nodeID int32, ok bool)
+	// Candidates returns the ordered candidate agents for (topic, partition):
+	// primary at [0], then deterministic alternates in hash order. Returns
+	// up to maxCandidates entries; nil if no candidates are available.
+	Candidates(topic string, partition int32, maxCandidates int) []Agent
 }
 
 // LazyPartitionAssignmentStrategy resolves the underlying strategy on every
@@ -64,81 +92,76 @@ func NewLazyPartitionAssignmentStrategy(resolve func() PartitionAssignmentStrate
 	return &LazyPartitionAssignmentStrategy{resolve: resolve}
 }
 
-// Primary implements PartitionAssignmentStrategy.
-func (l *LazyPartitionAssignmentStrategy) Primary(topic string, partition int32) (int32, bool) {
-	return l.resolve().Primary(topic, partition)
-}
-
-// Secondary implements PartitionAssignmentStrategy.
-func (l *LazyPartitionAssignmentStrategy) Secondary(topic string, partition int32) (int32, bool) {
-	return l.resolve().Secondary(topic, partition)
+// Candidates implements PartitionAssignmentStrategy.
+func (l *LazyPartitionAssignmentStrategy) Candidates(topic string, partition int32, maxCandidates int) []Agent {
+	return l.resolve().Candidates(topic, partition, maxCandidates)
 }
 
 // DefaultPartitionAssignmentStrategy is an immutable snapshot of the agent
-// pool. Both the leader and secondary maps are precomputed in the
-// constructor so the produce hot path reads them lock-free and alloc-free.
-// AgentPool.Refresh creates a new instance on every refresh.
+// pool. The leader map is precomputed in the constructor so the produce hot
+// path reads it lock-free; Candidates is computed lazily over the same agent
+// slice. AgentPool.Refresh creates a new instance on every refresh.
 type DefaultPartitionAssignmentStrategy struct {
-	leaders     map[topicPartition]int32
-	secondaries map[topicPartition]int32 // keys without an entry have no secondary; values are valid NodeIDs (including 0)
+	agents  []int32 // sorted ascending, snapshot at construction
+	leaders map[topicPartition]int32
 }
 
 func newDefaultPartitionAssignmentStrategy(agents []int32, leaders map[topicPartition]int32) *DefaultPartitionAssignmentStrategy {
-	// Precompute the secondary for every known (topic, partition). selectSecondary
-	// returns ok=false when no secondary exists; we record the absence implicitly
-	// by leaving the key out of the secondaries map.
-	secondaries := make(map[topicPartition]int32, len(leaders))
-	for tp, primary := range leaders {
-		if id, ok := selectSecondary(tp.topic, tp.partition, primary, agents); ok {
-			secondaries[tp] = id
-		}
-	}
 	return &DefaultPartitionAssignmentStrategy{
-		leaders:     leaders,
-		secondaries: secondaries,
+		agents:  agents,
+		leaders: leaders,
 	}
 }
 
-// Primary returns the partition leader NodeID.
-func (s *DefaultPartitionAssignmentStrategy) Primary(topic string, partition int32) (int32, bool) {
-	id, ok := s.leaders[topicPartition{topic: topic, partition: partition}]
-	return id, ok
-}
-
-// Secondary returns the precomputed secondary NodeID for hedging.
-func (s *DefaultPartitionAssignmentStrategy) Secondary(topic string, partition int32) (int32, bool) {
-	id, ok := s.secondaries[topicPartition{topic: topic, partition: partition}]
-	return id, ok
-}
-
-// selectSecondary picks a NodeID deterministically by hashing (topic,
-// partition) over the candidate list (sorted agents minus primary). Walks
-// the slice without allocating an intermediate one.
-func selectSecondary(topic string, partition int32, primary int32, all []int32) (int32, bool) {
-	if len(all) < 2 {
-		return 0, false
+// Candidates returns the ordered candidate agents for (topic, partition):
+// the partition leader first, then deterministic hash-walked alternates.
+// All entries are reported as AgentStateHealthy in this strategy; the demoter
+// strategy wrapper (to be added later) overrides State to mark probes.
+func (s *DefaultPartitionAssignmentStrategy) Candidates(topic string, partition int32, maxCandidates int) []Agent {
+	if maxCandidates <= 0 {
+		return nil
+	}
+	leader, ok := s.leaders[topicPartition{topic: topic, partition: partition}]
+	if !ok {
+		return nil
 	}
 
+	out := make([]Agent, 0, maxCandidates)
+	out = append(out, Agent{NodeID: leader, State: AgentStateHealthy})
+	if maxCandidates == 1 {
+		return out
+	}
+
+	// Walk the non-leader agents in deterministic hash order: start at
+	// hash(topic, partition) mod nonLeaderCount and step forward. The
+	// "skip leader" cost is amortised by checking each agent once per step.
+	nonLeaderCount := len(s.agents) - 1
+	if nonLeaderCount <= 0 {
+		return out
+	}
 	h := hashTopicPartition(topic, partition)
-
-	nonPrimary := len(all) - 1
-	if nonPrimary == 0 {
-		return 0, false
+	start := int(h % uint64(nonLeaderCount))
+	for offset := 0; offset < nonLeaderCount && len(out) < maxCandidates; offset++ {
+		idx := (start + offset) % nonLeaderCount
+		out = append(out, Agent{NodeID: nthNonLeader(s.agents, leader, idx), State: AgentStateHealthy})
 	}
-	idx := int(h % uint64(nonPrimary))
+	return out
+}
 
+// nthNonLeader returns the idx-th element of agents skipping leader. idx is
+// assumed to be in [0, len(agents)-1).
+func nthNonLeader(agents []int32, leader int32, idx int) int32 {
 	seen := 0
-	for _, id := range all {
-		if id == primary {
+	for _, id := range agents {
+		if id == leader {
 			continue
 		}
 		if seen == idx {
-			return id, true
+			return id
 		}
 		seen++
 	}
-
-	return 0, false
+	return 0 // unreachable when idx is in range
 }
 
 // hashTopicPartition hashes a (topic, partition) pair without heap allocation.

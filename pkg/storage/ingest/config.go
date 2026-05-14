@@ -115,11 +115,15 @@ type KafkaConfig struct {
 	WriteClients int                    `yaml:"write_clients" category:"deprecated"` // TODO Remove in Mimir 3.3.
 
 	// Warpstream-only settings, ignored when Backend != KafkaBackendWarpstream.
-	WarpstreamHedgeSlowMultiplier    float64       `yaml:"warpstream_hedge_slow_multiplier" category:"experimental"`
-	WarpstreamHedgeMaxSlowFraction   float64       `yaml:"warpstream_hedge_max_slow_fraction" category:"experimental"`
-	WarpstreamHedgeFaultyThreshold   float64       `yaml:"warpstream_hedge_faulty_threshold" category:"experimental"`
-	WarpstreamHedgeMaxFaultyFraction float64       `yaml:"warpstream_hedge_max_faulty_fraction" category:"experimental"`
-	WarpstreamHedgeMinDelay          time.Duration `yaml:"warpstream_hedge_min_delay" category:"experimental"`
+	WarpstreamHealthCheckSlowMultiplier    float64 `yaml:"warpstream_health_check_slow_multiplier" category:"experimental"`
+	WarpstreamHealthCheckMaxSlowFraction   float64 `yaml:"warpstream_health_check_max_slow_fraction" category:"experimental"`
+	WarpstreamHealthCheckFaultyThreshold   float64 `yaml:"warpstream_health_check_faulty_threshold" category:"experimental"`
+	WarpstreamHealthCheckMaxFaultyFraction float64 `yaml:"warpstream_health_check_max_faulty_fraction" category:"experimental"`
+
+	WarpstreamHedgeMinDelay  time.Duration `yaml:"warpstream_hedge_min_delay" category:"experimental"`
+	WarpstreamHedgeMaxAgents int           `yaml:"warpstream_hedge_max_agents" category:"experimental"`
+
+	WarpstreamDemoterProbeInterval time.Duration `yaml:"warpstream_demoter_probe_interval" category:"experimental"`
 
 	SASL       KafkaAuthConfig `yaml:",inline"`
 	TLSEnabled bool            `yaml:"tls_enabled"`
@@ -199,11 +203,13 @@ func (cfg *KafkaConfig) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) 
 	f.StringVar(&cfg.Backend, prefix+"backend", KafkaBackendKafka, fmt.Sprintf("The Kafka producer backend implementation. Supported values: %s.", util.JoinStrings(kafkaBackendOptions, ", ")))
 	f.Var(&cfg.Address, prefix+"address", "The Kafka seed broker address, or a comma-separated list of seed broker addresses.")
 
-	f.Float64Var(&cfg.WarpstreamHedgeSlowMultiplier, prefix+"warpstream-hedge-slow-multiplier", 2.0, "Hedge a Produce request when the primary agent's window-average latency exceeds this multiple of the cluster baseline. Only applies when "+prefix+"backend=warpstream.")
-	f.Float64Var(&cfg.WarpstreamHedgeMaxSlowFraction, prefix+"warpstream-hedge-max-slow-fraction", 0.3, "Suppress hedging when more than this fraction of agents are slow (cluster-wide issue). Only applies when "+prefix+"backend=warpstream.")
-	f.Float64Var(&cfg.WarpstreamHedgeFaultyThreshold, prefix+"warpstream-hedge-faulty-threshold", 0.05, "Mark an agent as faulty when its observed error rate exceeds this fraction. Only applies when "+prefix+"backend=warpstream.")
-	f.Float64Var(&cfg.WarpstreamHedgeMaxFaultyFraction, prefix+"warpstream-hedge-max-faulty-fraction", 0.3, "Suppress hedging when more than this fraction of agents are faulty (cluster-wide issue). Only applies when "+prefix+"backend=warpstream.")
+	f.Float64Var(&cfg.WarpstreamHealthCheckSlowMultiplier, prefix+"warpstream-health-check-slow-multiplier", 2.0, "Mark an agent as slow when its window-average latency exceeds this multiple of the cluster baseline. Shared by the Hedger and Demoter so they agree on what 'slow' means. Only applies when "+prefix+"backend=warpstream.")
+	f.Float64Var(&cfg.WarpstreamHealthCheckMaxSlowFraction, prefix+"warpstream-health-check-max-slow-fraction", 0.3, "Suppress slow-based action when more than this fraction of agents are slow (cluster-wide issue). Only applies when "+prefix+"backend=warpstream.")
+	f.Float64Var(&cfg.WarpstreamHealthCheckFaultyThreshold, prefix+"warpstream-health-check-faulty-threshold", 0.05, "Mark an agent as faulty when its observed error rate exceeds this fraction. Shared by the Hedger and Demoter so they agree on what 'faulty' means. Only applies when "+prefix+"backend=warpstream.")
+	f.Float64Var(&cfg.WarpstreamHealthCheckMaxFaultyFraction, prefix+"warpstream-health-check-max-faulty-fraction", 0.3, "Suppress faulty-based action when more than this fraction of agents are faulty (cluster-wide issue). Only applies when "+prefix+"backend=warpstream.")
 	f.DurationVar(&cfg.WarpstreamHedgeMinDelay, prefix+"warpstream-hedge-min-delay", time.Second, "Floor on the dynamically-computed hedge delay. Only applies when "+prefix+"backend=warpstream.")
+	f.IntVar(&cfg.WarpstreamHedgeMaxAgents, prefix+"warpstream-hedge-max-agents", 3, "Cap on how many per-partition candidates the hedge fanout considers when picking a fallback (excluding the primary and any agent already tried). Only applies when "+prefix+"backend=warpstream.")
+	f.DurationVar(&cfg.WarpstreamDemoterProbeInterval, prefix+"warpstream-demoter-probe-interval", time.Second, "Minimum wall-clock gap between probes to a demoted agent. The first routing decision in each interval that would have landed on the demoted agent is sent as a probe; the rest reroute to a healthy alternate. Only applies when "+prefix+"backend=warpstream.")
 
 	f.StringVar(&cfg.Topic, prefix+"topic", "", "The Kafka topic name.")
 	f.StringVar(&cfg.ClientID, prefix+"client-id", "", "The Kafka client ID.")
@@ -334,34 +340,33 @@ func (cfg *KafkaConfig) Validate() error {
 // KafkaConfig to a warpstreamclient.Config.
 func (cfg *KafkaConfig) ToWarpstreamClientConfig() (warpstreamclient.Config, error) {
 	wsCfg := warpstreamclient.Config{
-		Address:                 cfg.Address,
-		Topic:                   cfg.Topic,
-		ClientID:                cfg.ClientID,
-		DialTimeout:             cfg.DialTimeout,
-		WriteTimeout:            cfg.WriteTimeout,
-		TLSEnabled:              cfg.TLSEnabled,
-		SASLOptions:             kafkaAuthOptions(cfg.SASL),
-		Linger:                  defaultProducerLinger,
-		MaxBatchBytes:           producerBatchMaxBytes,
-		HedgeSlowMultiplier:     cfg.WarpstreamHedgeSlowMultiplier,
-		HedgeMaxSlowFraction:    cfg.WarpstreamHedgeMaxSlowFraction,
-		HedgeFaultyThreshold:    cfg.WarpstreamHedgeFaultyThreshold,
-		HedgeMaxFaultyFraction:  cfg.WarpstreamHedgeMaxFaultyFraction,
-		HedgeMinDelay:           cfg.WarpstreamHedgeMinDelay,
+		Address:       cfg.Address,
+		Topic:         cfg.Topic,
+		ClientID:      cfg.ClientID,
+		DialTimeout:   cfg.DialTimeout,
+		WriteTimeout:  cfg.WriteTimeout,
+		TLSEnabled:    cfg.TLSEnabled,
+		SASLOptions:   kafkaAuthOptions(cfg.SASL),
+		Linger:        defaultProducerLinger,
+		MaxBatchBytes: producerBatchMaxBytes,
+		HealthCheck: warpstreamclient.HealthCheckConfig{
+			SlowMultiplier:    cfg.WarpstreamHealthCheckSlowMultiplier,
+			MaxSlowFraction:   cfg.WarpstreamHealthCheckMaxSlowFraction,
+			FaultyThreshold:   cfg.WarpstreamHealthCheckFaultyThreshold,
+			MaxFaultyFraction: cfg.WarpstreamHealthCheckMaxFaultyFraction,
+		},
+		Hedger: warpstreamclient.HedgerConfig{
+			MinHedgeDelay:  cfg.WarpstreamHedgeMinDelay,
+			MaxHedgeAgents: cfg.WarpstreamHedgeMaxAgents,
+		},
+		Demoter: warpstreamclient.DemoterConfig{
+			ProbeInterval: cfg.WarpstreamDemoterProbeInterval,
+		},
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: defaultMetadataRefreshInterval,
 		DirectProducer: warpstreamclient.KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         cfg.WriteTimeout,
 			ProduceRequestTimeoutOverhead: writerRequestTimeoutOverhead,
-		},
-		// Retry knobs are intentionally not exposed as flags: the retry budget
-		// is governed primarily by the outer WriteTimeout, with MaxAttempts as
-		// a safety cap. Surfacing more knobs has no operational payoff today.
-		Retry: warpstreamclient.RetryingProducerConfig{
-			BackoffMin:               50 * time.Millisecond,
-			BackoffMax:               500 * time.Millisecond,
-			RetryThresholdMultiplier: 0.5,
-			MaxAttempts:              3,
 		},
 	}
 	if cfg.TLSEnabled {

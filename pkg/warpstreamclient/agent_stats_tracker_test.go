@@ -386,7 +386,7 @@ func TestAverageAgentStatsTracker_Scenarios(t *testing.T) {
 		}
 
 		_, ok := tr.AgentStats(now, primaryID)
-		assert.False(t, ok, "post-silence burst occupies one bucket; AgentStats must fail the spread gate")
+		assert.False(t, ok)
 	})
 
 	t.Run("high-throughput burst masquerading as long observation: spread gate blocks", func(t *testing.T) {
@@ -411,7 +411,7 @@ func TestAverageAgentStatsTracker_Scenarios(t *testing.T) {
 		require.True(t, ok)
 		cluster, ok := tr.ClusterStats(now, slowMultiplier, faultyThreshold)
 		require.True(t, ok)
-		assert.Greater(t, primary.Latency, cluster.SlowThreshold, "primary average must exceed slow threshold")
+		assert.Greater(t, primary.Latency, cluster.SlowThreshold)
 	})
 }
 

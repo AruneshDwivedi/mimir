@@ -15,12 +15,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // recordingFlush captures every flush invocation made by a buffer. onFlush,
-// if set, is called from inside the FlushFunc and may block; its returned
-// error is passed to done (used to inject failures or hold the flush to
-// coordinate timing).
+// if set, is called from inside the AgentFlushFunc and may block; its
+// returned error becomes the AgentFlushFunc's transport-level error (which
+// the buffer fires uniformly on each routed entry's done).
 type recordingFlush struct {
 	mu    sync.Mutex
 	calls []recordingFlushCall
@@ -37,17 +38,104 @@ func newRecordingFlush() *recordingFlush {
 	return &recordingFlush{}
 }
 
-func (r *recordingFlush) Func() FlushFunc {
-	return func(_ context.Context, nodeID int32, records []*kgo.Record, done func(error)) {
+func (r *recordingFlush) Func() AgentFlushFunc {
+	return func(_ context.Context, nodeID int32, partitions []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+		var bare []*kgo.Record
+		for _, p := range partitions {
+			bare = append(bare, p.records...)
+		}
 		r.mu.Lock()
-		r.calls = append(r.calls, recordingFlushCall{nodeID: nodeID, records: records})
+		r.calls = append(r.calls, recordingFlushCall{nodeID: nodeID, records: bare})
 		r.mu.Unlock()
 		var err error
 		if r.onFlush != nil {
-			err = r.onFlush(nodeID, records)
+			err = r.onFlush(nodeID, bare)
 		}
-		done(err)
+		return nil, err
 	}
+}
+
+// routedToSharedDone groups records by (topic, partition) targeted at a
+// uniform destination NodeID; each group's done feeds a shared callback that
+// fires exactly once after every group has completed, carrying the first
+// error observed (or nil). Used by tests that want "batch-level completion"
+// semantics across multiple partitions.
+func routedToSharedDone(nodeID int32, records []*kgo.Record, sharedDone func(error)) []routedTopicPartitionRecords {
+	if len(records) == 0 {
+		sharedDone(nil)
+		return nil
+	}
+	groups := groupByPartitionForTest(records)
+	var (
+		mu       sync.Mutex
+		pending  = len(groups)
+		firstErr error
+		fired    bool
+	)
+	fan := func(_ *kmsg.ProduceResponse, err error) {
+		mu.Lock()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		pending--
+		last := pending == 0 && !fired
+		if last {
+			fired = true
+		}
+		final := firstErr
+		mu.Unlock()
+		if last {
+			sharedDone(final)
+		}
+	}
+	return routedToWithDone(nodeID, records, func(_ []*kgo.Record) func(*kmsg.ProduceResponse, error) { return fan })
+}
+
+// routedToWithDone groups records by (topic, partition) at nodeID; doneFor
+// mints the per-group done.
+func routedToWithDone(nodeID int32, records []*kgo.Record, doneFor func([]*kgo.Record) func(*kmsg.ProduceResponse, error)) []routedTopicPartitionRecords {
+	groups := make(map[topicPartition]*routedTopicPartitionRecords)
+	var order []topicPartition
+	for _, r := range records {
+		key := topicPartition{topic: r.Topic, partition: r.Partition}
+		g, ok := groups[key]
+		if !ok {
+			g = &routedTopicPartitionRecords{
+				topicPartitionRecords: topicPartitionRecords{topic: r.Topic, partition: r.Partition},
+				nodeID:                nodeID,
+			}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.records = append(g.records, r)
+	}
+	out := make([]routedTopicPartitionRecords, 0, len(order))
+	for _, key := range order {
+		g := groups[key]
+		g.done = doneFor(g.records)
+		out = append(out, *g)
+	}
+	return out
+}
+
+// groupByPartitionForTest returns the count of distinct (topic, partition)
+// groups in records.
+func groupByPartitionForTest(records []*kgo.Record) map[topicPartition]struct{} {
+	groups := make(map[topicPartition]struct{})
+	for _, r := range records {
+		groups[topicPartition{topic: r.Topic, partition: r.Partition}] = struct{}{}
+	}
+	return groups
+}
+
+// unwrapPartitions flattens partition groups into a bare *kgo.Record slice, in
+// the order the partitions and records appear.
+func unwrapPartitions(partitions []routedTopicPartitionRecords) []*kgo.Record {
+	var out []*kgo.Record
+	for _, p := range partitions {
+		out = append(out, p.records...)
+	}
+	return out
 }
 
 func (r *recordingFlush) snapshot() []recordingFlushCall {
@@ -76,7 +164,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		t.Cleanup(a.Close)
 
 		done := make(chan error, 1)
-		a.Add([]*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -100,13 +188,12 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		second := makeRecord("t", 0, string(make([]byte, 50)))
 
 		done1 := make(chan error, 1)
-		a.Add([]*kgo.Record{first}, func(err error) { done1 <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{first}, func(err error) { done1 <- err }))
 
 		done2 := make(chan error, 1)
-		a.Add([]*kgo.Record{second}, func(err error) { done2 <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{second}, func(err error) { done2 <- err }))
 
-		require.Eventually(t, func() bool { return flush.callCount() >= 1 }, time.Second, 10*time.Millisecond,
-			"overflow should flush immediately, before linger")
+		require.Eventually(t, func() bool { return flush.callCount() >= 1 }, time.Second, 10*time.Millisecond)
 
 		select {
 		case err := <-done1:
@@ -122,8 +209,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("second done did not fire after Close")
 		}
-		assert.Equal(t, float64(2), testutil.ToFloat64(m.lingerFlushesTotal),
-			"one overflow flush + one Close flush")
+		assert.Equal(t, float64(2), testutil.ToFloat64(m.lingerFlushesTotal))
 	})
 
 	t.Run("close flushes pending batch", func(t *testing.T) {
@@ -132,7 +218,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		a := NewAgentRecordBuffer(7, time.Hour, 1<<20, flush.Func(), m)
 
 		done := make(chan error, 1)
-		a.Add([]*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		require.Equal(t, 0, flush.callCount())
 		a.Close()
@@ -156,7 +242,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		t.Cleanup(a.Close)
 
 		done := make(chan error, 1)
-		a.Add([]*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -164,8 +250,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("done did not fire")
 		}
-		assert.Equal(t, float64(1), testutil.ToFloat64(m.lingerFlushesTotal),
-			"flush metric counts every flush attempt regardless of outcome")
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.lingerFlushesTotal))
 	})
 
 	t.Run("empty records: cb fires synchronously with nil", func(t *testing.T) {
@@ -175,7 +260,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		t.Cleanup(a.Close)
 
 		done := make(chan error, 1)
-		a.Add(nil, func(err error) { done <- err })
+		a.Add(routedToSharedDone(1, nil, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -194,7 +279,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		a.Close()
 
 		done := make(chan error, 1)
-		a.Add([]*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -202,8 +287,7 @@ func TestAgentRecordBuffer_Add(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("done did not fire after Add on closed buffer")
 		}
-		assert.Equal(t, float64(0), testutil.ToFloat64(m.lingerFlushesTotal),
-			"rejected Add must not increment flush metric")
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.lingerFlushesTotal))
 	})
 }
 
@@ -281,20 +365,21 @@ func TestAgentRecordBuffer_BufferedWireBytes(t *testing.T) {
 				1,
 				time.Hour,
 				1<<30,
-				func(_ context.Context, _ int32, _ []*kgo.Record, done func(error)) { done(nil) },
+				func(_ context.Context, _ int32, _ []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+					return nil, nil
+				},
 				newMetrics(prometheus.NewPedanticRegistry()),
 			)
 			t.Cleanup(a.Close)
 
-			a.Add(tc.records, func(error) {})
+			a.Add(routedToSharedDone(1, tc.records, func(error) {}))
 
 			a.mu.Lock()
 			running := a.bufferedWireBytes
 			a.mu.Unlock()
 
 			actual := actualUncompressedMultiRecordBatchWireSize(tc.records)
-			assert.Equal(t, actual, running,
-				"running bufferedWireBytes must equal the actual on-wire batch size produced by kmsg.RecordBatch.AppendTo")
+			assert.Equal(t, actual, running)
 		})
 	}
 }
@@ -312,9 +397,13 @@ func TestAgentRecordBuffer_BufferedWireBytes_AfterEarlyFlush(t *testing.T) {
 		time.Hour,
 		// Tight cap: anything beyond ~512 bytes pushes a small batch over.
 		512,
-		func(_ context.Context, _ int32, recs []*kgo.Record, done func(error)) {
+		func(_ context.Context, _ int32, partitions []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+			var recs []*kgo.Record
+			for _, p := range partitions {
+				recs = append(recs, p.records...)
+			}
 			flushed <- recs
-			done(nil)
+			return nil, nil
 		},
 		newMetrics(prometheus.NewPedanticRegistry()),
 	)
@@ -325,14 +414,14 @@ func TestAgentRecordBuffer_BufferedWireBytes_AfterEarlyFlush(t *testing.T) {
 		{Value: bytes.Repeat([]byte("x"), 200), Timestamp: time.UnixMilli(1_000_000)},
 		{Value: bytes.Repeat([]byte("y"), 200), Timestamp: time.UnixMilli(1_000_010)},
 	}
-	a.Add(first, func(error) {})
+	a.Add(routedToSharedDone(1, first, func(error) {}))
 
 	// Second Add doesn't fit on top of the first → must trigger an early
 	// flush of `first` and re-cost as a fresh batch anchored on second[0].
 	second := []*kgo.Record{
 		{Value: bytes.Repeat([]byte("z"), 200), Timestamp: time.UnixMilli(2_000_000)},
 	}
-	a.Add(second, func(error) {})
+	a.Add(routedToSharedDone(1, second, func(error) {}))
 
 	// First batch must have been flushed with exactly `first`.
 	select {
@@ -349,10 +438,8 @@ func TestAgentRecordBuffer_BufferedWireBytes_AfterEarlyFlush(t *testing.T) {
 	anchor := a.bufferedFirstTimestamp
 	a.mu.Unlock()
 
-	assert.Equal(t, second[0].Timestamp.UnixMilli(), anchor,
-		"firstTimestamp anchor must reset to the first record of the post-flush batch")
-	assert.Equal(t, actualUncompressedMultiRecordBatchWireSize(second), running,
-		"post-flush bufferedWireBytes must be costed from scratch (header + offsetDelta=0 + tsDelta=0)")
+	assert.Equal(t, second[0].Timestamp.UnixMilli(), anchor)
+	assert.Equal(t, actualUncompressedMultiRecordBatchWireSize(second), running)
 }
 
 func TestAgentRecordBuffer_Close(t *testing.T) {
@@ -376,7 +463,7 @@ func TestAgentRecordBuffer_Close(t *testing.T) {
 		a := NewAgentRecordBuffer(1, 10*time.Millisecond, 1<<20, flush.Func(), m)
 
 		done := make(chan error, 1)
-		a.Add([]*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		a.Add(routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		require.Eventually(t, func() bool { return flush.callCount() == 1 },
 			time.Second, 10*time.Millisecond)

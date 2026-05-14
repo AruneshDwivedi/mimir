@@ -5,6 +5,7 @@ package warpstreamclient
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,22 +14,74 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// fixedAgentResolver routes every record to the same agent NodeID.
-func fixedAgentResolver(nodeID int32) AgentResolver {
-	return func(string, int32) (int32, bool) { return nodeID, true }
+// routedToMany maps each record to its destination nodeID via routeBy and
+// installs a shared done that fires exactly once after every record has
+// completed. routeBy(topic, partition) returns the destination; the helper
+// is the test equivalent of WarpstreamClient.routeRecords paired with the
+// caller's promise/wait coordination.
+func routedToMany(records []*kgo.Record, routeBy func(string, int32) int32, sharedDone func(error)) []routedTopicPartitionRecords {
+	if len(records) == 0 {
+		sharedDone(nil)
+		return nil
+	}
+	groups := make(map[topicPartition]*routedTopicPartitionRecords)
+	var order []topicPartition
+	for _, r := range records {
+		key := topicPartition{topic: r.Topic, partition: r.Partition}
+		g, ok := groups[key]
+		if !ok {
+			g = &routedTopicPartitionRecords{
+				topicPartitionRecords: topicPartitionRecords{topic: r.Topic, partition: r.Partition},
+				nodeID:                routeBy(r.Topic, r.Partition),
+			}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.records = append(g.records, r)
+	}
+	var (
+		mu       sync.Mutex
+		pending  = len(order)
+		firstErr error
+		fired    bool
+	)
+	fan := func(_ *kmsg.ProduceResponse, err error) {
+		mu.Lock()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		pending--
+		last := pending == 0 && !fired
+		if last {
+			fired = true
+		}
+		final := firstErr
+		mu.Unlock()
+		if last {
+			sharedDone(final)
+		}
+	}
+	out := make([]routedTopicPartitionRecords, 0, len(order))
+	for _, key := range order {
+		g := groups[key]
+		g.done = fan
+		out = append(out, *g)
+	}
+	return out
 }
 
 func TestClusterRecordBuffer_Add(t *testing.T) {
 	t.Run("single agent: routes through and flushes via linger", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(20*time.Millisecond, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(20*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
-		c.Add(context.Background(), []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		c.Add(context.Background(), routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -44,21 +97,21 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 
 	t.Run("two agents flush independently into separate batches", func(t *testing.T) {
 		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{
-				{"t", 0}: 1,
-				{"t", 1}: 2,
+			candidates: map[partitionKey][]Agent{
+				{"t", 0}: healthyAgents(1),
+				{"t", 1}: healthyAgents(2),
 			},
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(20*time.Millisecond, 1<<20, strat.Primary, flush.Func(), m)
+		c := NewClusterRecordBuffer(20*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
-		c.Add(context.Background(), []*kgo.Record{
+		c.Add(context.Background(), routedToMany([]*kgo.Record{
 			makeRecord("t", 0, "a"),
 			makeRecord("t", 1, "b"),
-		}, func(err error) { done <- err })
+		}, primaryOf(strat), func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -77,21 +130,21 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 
 	t.Run("multi-partition records to same agent batch into one flush", func(t *testing.T) {
 		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{
-				{"t", 0}: 1,
-				{"t", 1}: 1, // both partitions go to the same agent
+			candidates: map[partitionKey][]Agent{
+				{"t", 0}: healthyAgents(1),
+				{"t", 1}: healthyAgents(1), // both partitions go to the same agent
 			},
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(20*time.Millisecond, 1<<20, strat.Primary, flush.Func(), m)
+		c := NewClusterRecordBuffer(20*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
-		c.Add(context.Background(), []*kgo.Record{
+		c.Add(context.Background(), routedToMany([]*kgo.Record{
 			makeRecord("t", 0, "a"),
 			makeRecord("t", 1, "b"),
-		}, func(err error) { done <- err })
+		}, primaryOf(strat), func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -101,7 +154,7 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 		}
 
 		calls := flush.snapshot()
-		require.Len(t, calls, 1, "records to the same agent should batch into one flush")
+		require.Len(t, calls, 1)
 		assert.Equal(t, int32(1), calls[0].nodeID)
 		assert.Len(t, calls[0].records, 2)
 		assert.Equal(t, int64(0), c.BufferedBytes())
@@ -110,28 +163,28 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 
 	t.Run("done called once even when records span two agents", func(t *testing.T) {
 		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{
-				{"t", 0}: 1,
-				{"t", 1}: 2,
+			candidates: map[partitionKey][]Agent{
+				{"t", 0}: healthyAgents(1),
+				{"t", 1}: healthyAgents(2),
 			},
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, strat.Primary, flush.Func(), m)
+		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		var fires atomic.Int32
 		ch := make(chan struct{}, 1)
-		c.Add(context.Background(), []*kgo.Record{
+		c.Add(context.Background(), routedToMany([]*kgo.Record{
 			makeRecord("t", 0, "a"),
 			makeRecord("t", 1, "b"),
-		}, func(error) {
+		}, primaryOf(strat), func(error) {
 			fires.Add(1)
 			select {
 			case ch <- struct{}{}:
 			default:
 			}
-		})
+		}))
 
 		select {
 		case <-ch:
@@ -147,9 +200,9 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 
 	t.Run("done returns first error when one of two agents fails", func(t *testing.T) {
 		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{
-				{"t", 0}: 1,
-				{"t", 1}: 2,
+			candidates: map[partitionKey][]Agent{
+				{"t", 0}: healthyAgents(1),
+				{"t", 1}: healthyAgents(2),
 			},
 		}
 		flush := newRecordingFlush()
@@ -161,14 +214,14 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 			return nil
 		}
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, strat.Primary, flush.Func(), m)
+		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
-		c.Add(context.Background(), []*kgo.Record{
+		c.Add(context.Background(), routedToMany([]*kgo.Record{
 			makeRecord("t", 0, "a"),
 			makeRecord("t", 1, "b"),
-		}, func(err error) { done <- err })
+		}, primaryOf(strat), func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -180,41 +233,14 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 		assert.Equal(t, int64(0), c.BufferedRecords())
 	})
 
-	t.Run("unresolved record fails the whole add synchronously", func(t *testing.T) {
-		flush := newRecordingFlush()
-		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{{"t", 0}: 1},
-		}
-		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(time.Hour, 1<<20, strat.Primary, flush.Func(), m)
-		t.Cleanup(c.Close)
-
-		done := make(chan error, 1)
-		c.Add(context.Background(), []*kgo.Record{
-			makeRecord("t", 0, "a"),
-			makeRecord("t", 1, "b"),
-		}, func(err error) { done <- err })
-
-		select {
-		case err := <-done:
-			require.Error(t, err)
-			assert.ErrorContains(t, err, "no agent assigned")
-		case <-time.After(time.Second):
-			t.Fatal("done did not fire")
-		}
-		assert.Equal(t, 0, flush.callCount())
-		assert.Equal(t, int64(0), c.BufferedBytes())
-		assert.Equal(t, int64(0), c.BufferedRecords())
-	})
-
 	t.Run("empty records: done fires synchronously with nil", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(time.Hour, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(time.Hour, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
-		c.Add(context.Background(), nil, func(err error) { done <- err })
+		c.Add(context.Background(), routedToSharedDone(1, nil, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -230,11 +256,11 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 	t.Run("add after close fails fast", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(time.Hour, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(time.Hour, 1<<20, flush.Func(), m)
 		c.Close()
 
 		done := make(chan error, 1)
-		c.Add(context.Background(), []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		c.Add(context.Background(), routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -249,14 +275,14 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 	t.Run("context already canceled: done fires synchronously with ctx error", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(time.Hour, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(time.Hour, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
 		done := make(chan error, 1)
-		c.Add(ctx, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err })
+		c.Add(ctx, routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
 
 		select {
 		case err := <-done:
@@ -277,21 +303,20 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 			return nil
 		}
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		const value = "v"
 		done := make(chan error, 1)
-		c.Add(ctx, []*kgo.Record{makeRecord("t", 0, value)}, func(err error) { done <- err })
+		c.Add(ctx, routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, value)}, func(err error) { done <- err }))
 
 		// Wait for the linger to fire and the flush goroutine to enter onFlush.
 		require.Eventually(t, func() bool { return flush.callCount() == 1 },
 			time.Second, 10*time.Millisecond)
 
 		// While the flush is held, the bytes are accounted as in-flight.
-		assert.Equal(t, int64(len(value)), c.BufferedBytes(),
-			"records held by the flush must be reflected as in-flight bytes")
+		assert.Equal(t, int64(len(value)), c.BufferedBytes())
 		assert.Equal(t, int64(1), c.BufferedRecords())
 
 		// Cancel while the flush is still blocked.
@@ -321,9 +346,9 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 
 	t.Run("multi-agent: ctx canceled mid-flight fires done exactly once with ctx error", func(t *testing.T) {
 		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{
-				{"t", 0}: 1,
-				{"t", 1}: 2,
+			candidates: map[partitionKey][]Agent{
+				{"t", 0}: healthyAgents(1),
+				{"t", 1}: healthyAgents(2),
 			},
 		}
 		flush := newRecordingFlush()
@@ -334,20 +359,20 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 			return nil
 		}
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, strat.Primary, flush.Func(), m)
+		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		var fires atomic.Int32
 		done := make(chan error, 1)
 		const valueA, valueB = "aa", "bb"
-		c.Add(ctx, []*kgo.Record{
+		c.Add(ctx, routedToMany([]*kgo.Record{
 			makeRecord("t", 0, valueA),
 			makeRecord("t", 1, valueB),
-		}, func(err error) {
+		}, primaryOf(strat), func(err error) {
 			fires.Add(1)
 			done <- err
-		})
+		}))
 
 		// Wait for both agent flushes to enter onFlush (i.e., both linger
 		// timers fired and dispatched).
@@ -355,8 +380,7 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 			time.Second, 10*time.Millisecond)
 
 		// Both agents' bytes are accounted as in-flight.
-		assert.Equal(t, int64(len(valueA)+len(valueB)), c.BufferedBytes(),
-			"both agents' records counted as in-flight bytes")
+		assert.Equal(t, int64(len(valueA)+len(valueB)), c.BufferedBytes())
 		assert.Equal(t, int64(2), c.BufferedRecords())
 
 		cancel()
@@ -387,16 +411,16 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 	t.Run("context canceled after success is a no-op", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(10*time.Millisecond, 1<<20, flush.Func(), m)
 		t.Cleanup(c.Close)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		var fires atomic.Int32
 		var observedErr atomic.Pointer[error]
-		c.Add(ctx, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) {
+		c.Add(ctx, routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) {
 			fires.Add(1)
 			observedErr.Store(&err)
-		})
+		}))
 
 		require.Eventually(t, func() bool { return fires.Load() == 1 },
 			time.Second, 10*time.Millisecond, "done did not fire on flush success")
@@ -410,10 +434,8 @@ func TestClusterRecordBuffer_Add(t *testing.T) {
 			100*time.Millisecond, 10*time.Millisecond)
 		require.NotNil(t, observedErr.Load())
 		assert.NoError(t, *observedErr.Load())
-		assert.Equal(t, int64(0), c.BufferedBytes(),
-			"late ctx-cancel must not double-decrement bufferedBytes")
-		assert.Equal(t, int64(0), c.BufferedRecords(),
-			"late ctx-cancel must not double-decrement bufferedRecords")
+		assert.Equal(t, int64(0), c.BufferedBytes())
+		assert.Equal(t, int64(0), c.BufferedRecords())
 	})
 }
 
@@ -421,7 +443,7 @@ func TestClusterRecordBuffer_Close(t *testing.T) {
 	t.Run("idempotent", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(time.Hour, 1<<20, fixedAgentResolver(1), flush.Func(), m)
+		c := NewClusterRecordBuffer(time.Hour, 1<<20, flush.Func(), m)
 
 		c.Close()
 		c.Close() // must not panic or hang
@@ -429,25 +451,24 @@ func TestClusterRecordBuffer_Close(t *testing.T) {
 
 	t.Run("flushes pending in every per-agent buffer", func(t *testing.T) {
 		strat := &mockPartitionAssignmentStrategy{
-			primary: map[partitionKey]int32{
-				{"t", 0}: 1,
-				{"t", 1}: 2,
+			candidates: map[partitionKey][]Agent{
+				{"t", 0}: healthyAgents(1),
+				{"t", 1}: healthyAgents(2),
 			},
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterRecordBuffer(time.Hour, 1<<20, strat.Primary, flush.Func(), m)
+		c := NewClusterRecordBuffer(time.Hour, 1<<20, flush.Func(), m)
 
 		done := make(chan error, 1)
 		const valueA, valueB = "a", "b"
-		c.Add(context.Background(), []*kgo.Record{
+		c.Add(context.Background(), routedToMany([]*kgo.Record{
 			makeRecord("t", 0, valueA),
 			makeRecord("t", 1, valueB),
-		}, func(err error) { done <- err })
+		}, primaryOf(strat), func(err error) { done <- err }))
 
 		assert.Equal(t, 0, flush.callCount())
-		assert.Equal(t, int64(len(valueA)+len(valueB)), c.BufferedBytes(),
-			"records buffered before Close are accounted")
+		assert.Equal(t, int64(len(valueA)+len(valueB)), c.BufferedBytes())
 		assert.Equal(t, int64(2), c.BufferedRecords())
 
 		c.Close()

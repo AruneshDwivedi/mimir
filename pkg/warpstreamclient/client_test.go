@@ -32,29 +32,31 @@ func newTestWarpstreamClient(t *testing.T, topic string, numPartitions int32) (*
 	cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topic)
 
 	cfg := Config{
-		Address:                 []string{clusterAddr},
-		Topic:                   topic,
-		ClientID:                "warpstream-test",
-		DialTimeout:             2 * time.Second,
-		WriteTimeout:            5 * time.Second,
-		Linger:                  10 * time.Millisecond,
-		MaxBatchBytes:           1 << 20,
-		HedgeSlowMultiplier:     2.0,
-		HedgeMaxSlowFraction:    0.3,
-		HedgeFaultyThreshold:    0.05,
-		HedgeMaxFaultyFraction:  0.3,
-		HedgeMinDelay:           10 * time.Millisecond,
+		Address:       []string{clusterAddr},
+		Topic:         topic,
+		ClientID:      "warpstream-test",
+		DialTimeout:   2 * time.Second,
+		WriteTimeout:  5 * time.Second,
+		Linger:        10 * time.Millisecond,
+		MaxBatchBytes: 1 << 20,
+		HealthCheck: HealthCheckConfig{
+			SlowMultiplier:    2.0,
+			MaxSlowFraction:   0.3,
+			FaultyThreshold:   0.05,
+			MaxFaultyFraction: 0.3,
+		},
+		Hedger: HedgerConfig{
+			MinHedgeDelay:  10 * time.Millisecond,
+			MaxHedgeAgents: 3,
+		},
+		Demoter: DemoterConfig{
+			ProbeInterval: time.Second,
+		},
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: 10 * time.Second,
 		DirectProducer: KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         2 * time.Second,
 			ProduceRequestTimeoutOverhead: time.Second,
-		},
-		Retry: RetryingProducerConfig{
-			BackoffMin:               50 * time.Millisecond,
-			BackoffMax:               500 * time.Millisecond,
-			RetryThresholdMultiplier: 0.5,
-			MaxAttempts:              16,
 		},
 	}
 
@@ -168,8 +170,7 @@ func TestWarpstreamClient_ProduceSync(t *testing.T) {
 
 		// Per-record outcomes preserve input order.
 		require.Error(t, results[0].Err)
-		assert.ErrorIs(t, results[0].Err, kerr.MessageTooLarge,
-			"oversized record must fail with kerr.MessageTooLarge so callers can detect it via errors.Is")
+		assert.ErrorIs(t, results[0].Err, kerr.MessageTooLarge)
 		assert.Same(t, records[0], results[0].Record)
 
 		assert.NoError(t, results[1].Err)
@@ -198,7 +199,7 @@ func TestWarpstreamClient_Produce(t *testing.T) {
 		select {
 		case got := <-done:
 			require.NoError(t, got.err)
-			assert.Same(t, input, got.r, "promise must receive the same record pointer")
+			assert.Same(t, input, got.r)
 		case <-time.After(time.Second):
 			t.Fatal("promise did not fire")
 		}
@@ -216,6 +217,7 @@ func TestWarpstreamClient_Produce(t *testing.T) {
 		select {
 		case err := <-done:
 			require.Error(t, err)
+			assert.ErrorContains(t, err, "no agent assigned")
 		case <-time.After(time.Second):
 			t.Fatal("promise did not fire")
 		}
@@ -235,8 +237,7 @@ func TestWarpstreamClient_Produce(t *testing.T) {
 		select {
 		case err := <-done:
 			require.Error(t, err)
-			assert.ErrorIs(t, err, kerr.MessageTooLarge,
-				"oversized record must fail with kerr.MessageTooLarge so callers can detect it via errors.Is")
+			assert.ErrorIs(t, err, kerr.MessageTooLarge)
 		case <-time.After(100 * time.Millisecond):
 			t.Fatal("promise did not fire — rejection must be synchronous, not buffered")
 		}
@@ -340,12 +341,12 @@ func TestWarpstreamClient_Close(t *testing.T) {
 
 		// Produce without waiting for the linger.
 		doneCh := make(chan error, 1)
-		c.buffer.Add(context.Background(), []*kgo.Record{
+		c.buffer.Add(context.Background(), routedToSharedDone(0, []*kgo.Record{
 			{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()},
-		}, func(err error) { doneCh <- err })
+		}, func(err error) { doneCh <- err }))
 
 		c.Close()
-		require.NoError(t, <-doneCh, "pending record must be flushed by Close")
+		require.NoError(t, <-doneCh)
 
 		// Verify the record landed.
 		consumer, err := kgo.NewClient(
@@ -365,21 +366,21 @@ func TestWarpstreamClient_Close(t *testing.T) {
 	})
 }
 
-// produceClient is the minimum surface BenchmarkProduce exercises against
+// produceClient is the minimum surface BenchmarkClient_Produce exercises against
 // both kgo.Client and *WarpstreamClient.
 type produceClient interface {
 	Produce(ctx context.Context, r *kgo.Record, promise func(*kgo.Record, error))
 	Close()
 }
 
-// BenchmarkProduce stresses Produce() throughput for both backends against
+// BenchmarkClient_Produce stresses Produce() throughput for both backends against
 // the same kfake cluster (multi-broker, multi-partition), with many concurrent
 // goroutines fanning small records across partitions. To keep the comparison
 // apples-to-apples, the franz-go side uses the *kgo.Client embedded in the
 // WarpstreamClient — both legs run with identical kgo configuration. The
 // custom records/sec metric reports post-completion throughput; combined
 // with -benchmem it gives a per-record CPU and allocation profile.
-func BenchmarkProduce(b *testing.B) {
+func BenchmarkClient_Produce(b *testing.B) {
 	const (
 		topic         = "bench-topic"
 		numPartitions = int32(500)
@@ -392,20 +393,32 @@ func BenchmarkProduce(b *testing.B) {
 	b.Cleanup(cluster.Close)
 
 	cfg := Config{
-		Address:                 []string{addr},
-		Topic:                   topic,
-		ClientID:                "warpstream-bench",
-		DialTimeout:             2 * time.Second,
-		WriteTimeout:            30 * time.Second,
-		Linger:                  50 * time.Millisecond,
-		MaxBatchBytes:           16 << 20,
-		HedgeSlowMultiplier:     2.0,
-		HedgeMaxSlowFraction:    0.3,
-		HedgeFaultyThreshold:    0.05,
-		HedgeMaxFaultyFraction:  0.3,
-		HedgeMinDelay:           time.Hour, // Disable hedging: never fires within the benchmark.
+		Address:       []string{addr},
+		Topic:         topic,
+		ClientID:      "warpstream-bench",
+		DialTimeout:   2 * time.Second,
+		WriteTimeout:  30 * time.Second,
+		Linger:        50 * time.Millisecond,
+		MaxBatchBytes: 16 << 20,
+		HealthCheck: HealthCheckConfig{
+			SlowMultiplier:    2.0,
+			MaxSlowFraction:   0.3,
+			FaultyThreshold:   0.05,
+			MaxFaultyFraction: 0.3,
+		},
+		Hedger: HedgerConfig{
+			MinHedgeDelay:  time.Hour, // Disable hedging: never fires within the benchmark.
+			MaxHedgeAgents: 3,
+		},
+		Demoter: DemoterConfig{
+			ProbeInterval: time.Second,
+		},
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: time.Hour,
+		DirectProducer: KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         10 * time.Second,
+			ProduceRequestTimeoutOverhead: time.Second,
+		},
 	}
 	wsc, err := NewWarpstreamClient(cfg, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	require.NoError(b, err)

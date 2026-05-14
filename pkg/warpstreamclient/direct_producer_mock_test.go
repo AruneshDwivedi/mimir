@@ -15,10 +15,10 @@ import (
 )
 
 type mockDirectProducerCall struct {
-	nodeID int32
-	req    *kmsg.ProduceRequest
-	err    error     // nil on success; context.Err() if ctx was cancelled
-	sentAt time.Time // when the call was recorded (after any configured delay)
+	nodeID     int32
+	partitions []topicPartitionRecords
+	err        error     // nil on success; context.Err() if ctx was cancelled
+	sentAt     time.Time // when the call was recorded (after any configured delay)
 }
 
 // mockDirectProducer is a test double for DirectProducer. All maps are keyed by nodeID.
@@ -36,7 +36,7 @@ type mockDirectProducer struct {
 	// errors. errs[nodeID] (if set) still takes precedence. Tests that need
 	// scripted per-attempt outcomes (e.g. retry-loop tests) set respFn with
 	// their own atomic counter to vary the response/error per call.
-	respFn func(nodeID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error)
+	respFn func(nodeID int32, partitions []topicPartitionRecords) (*kmsg.ProduceResponse, error)
 }
 
 func newMockDirectProducer() *mockDirectProducer {
@@ -47,7 +47,7 @@ func newMockDirectProducer() *mockDirectProducer {
 	}
 }
 
-func (m *mockDirectProducer) Produce(ctx context.Context, nodeID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) {
+func (m *mockDirectProducer) ProduceSync(ctx context.Context, nodeID int32, partitions []topicPartitionRecords) (*kmsg.ProduceResponse, error) {
 	m.mu.Lock()
 	delay := m.delays[nodeID]
 	err := m.errs[nodeID]
@@ -59,7 +59,7 @@ func (m *mockDirectProducer) Produce(ctx context.Context, nodeID int32, req *kms
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
-			m.record(nodeID, req, ctx.Err())
+			m.record(nodeID, partitions, ctx.Err())
 			return nil, ctx.Err()
 		}
 	}
@@ -67,26 +67,26 @@ func (m *mockDirectProducer) Produce(ctx context.Context, nodeID int32, req *kms
 		select {
 		case <-block:
 		case <-ctx.Done():
-			m.record(nodeID, req, ctx.Err())
+			m.record(nodeID, partitions, ctx.Err())
 			return nil, ctx.Err()
 		}
 	}
 	if err != nil {
-		m.record(nodeID, req, err)
+		m.record(nodeID, partitions, err)
 		return nil, err
 	}
 	if respFn != nil {
-		resp, fnErr := respFn(nodeID, req)
-		m.record(nodeID, req, fnErr)
+		resp, fnErr := respFn(nodeID, partitions)
+		m.record(nodeID, partitions, fnErr)
 		return resp, fnErr
 	}
-	m.record(nodeID, req, nil)
+	m.record(nodeID, partitions, nil)
 	return kmsg.NewPtrProduceResponse(), nil
 }
 
-func (m *mockDirectProducer) record(nodeID int32, req *kmsg.ProduceRequest, err error) {
+func (m *mockDirectProducer) record(nodeID int32, partitions []topicPartitionRecords, err error) {
 	m.mu.Lock()
-	m.calls = append(m.calls, mockDirectProducerCall{nodeID: nodeID, req: req, err: err, sentAt: time.Now()})
+	m.calls = append(m.calls, mockDirectProducerCall{nodeID: nodeID, partitions: partitions, err: err, sentAt: time.Now()})
 	m.mu.Unlock()
 }
 
@@ -112,11 +112,10 @@ func TestMockDirectProducer_MultipleCalls(t *testing.T) {
 	t.Run("calls are recorded in order across multiple produces", func(t *testing.T) {
 		m := newMockDirectProducer()
 		ctx := context.Background()
-		req := &kmsg.ProduceRequest{}
 
-		_, _ = m.Produce(ctx, 1, req)
-		_, _ = m.Produce(ctx, 2, req)
-		_, _ = m.Produce(ctx, 1, req)
+		_, _ = m.ProduceSync(ctx, 1, nil)
+		_, _ = m.ProduceSync(ctx, 2, nil)
+		_, _ = m.ProduceSync(ctx, 1, nil)
 
 		calls := m.recordedCalls()
 		require.Len(t, calls, 3)
@@ -132,7 +131,7 @@ func TestMockDirectProducer_MultipleCalls(t *testing.T) {
 			wg.Add(1)
 			go func(nodeID int32) {
 				defer wg.Done()
-				_, _ = m.Produce(context.Background(), nodeID, &kmsg.ProduceRequest{})
+				_, _ = m.ProduceSync(context.Background(), nodeID, nil)
 			}(int32(i))
 		}
 		wg.Wait()
@@ -146,7 +145,7 @@ func TestMockDirectProducer_MultipleCalls(t *testing.T) {
 
 		done := make(chan struct{})
 		go func() {
-			_, _ = m.Produce(context.Background(), 1, &kmsg.ProduceRequest{})
+			_, _ = m.ProduceSync(context.Background(), 1, nil)
 			close(done)
 		}()
 
@@ -200,7 +199,7 @@ func TestMockDirectProducer(t *testing.T) {
 			defer cancel()
 
 			start := time.Now()
-			_, err := m.Produce(ctx, tc.nodeID, &kmsg.ProduceRequest{})
+			_, err := m.ProduceSync(ctx, tc.nodeID, nil)
 
 			if tc.wantErr {
 				require.Error(t, err)

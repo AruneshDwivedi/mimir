@@ -43,14 +43,14 @@ func TestAgentPool_Refresh(t *testing.T) {
 		assert.NotEqual(t, [16]byte{}, id)
 	})
 
-	t.Run("Strategy.Primary returns a non-zero leader for each partition", func(t *testing.T) {
+	t.Run("Strategy.Candidates returns a non-zero leader for each partition", func(t *testing.T) {
 		_, err := pool.Refresh(context.Background())
 		require.NoError(t, err)
 		strategy := pool.Strategy()
 		for part := int32(0); part < numPartitions; part++ {
-			nodeID, ok := strategy.Primary(topicName, part)
-			require.True(t, ok)
-			assert.GreaterOrEqual(t, nodeID, int32(0))
+			cands := strategy.Candidates(topicName, part, 1)
+			require.NotEmpty(t, cands)
+			assert.GreaterOrEqual(t, cands[0].NodeID, int32(0))
 		}
 	})
 
@@ -83,10 +83,7 @@ func TestAgentPool_StrategyBeforeRefresh(t *testing.T) {
 		pool := NewAgentPool(nil)
 		s := pool.Strategy()
 		require.NotNil(t, s)
-		_, ok := s.Primary("topic", 0)
-		assert.False(t, ok)
-		_, ok = s.Secondary("topic", 0)
-		assert.False(t, ok)
+		assert.Empty(t, s.Candidates("topic", 0, 2))
 	})
 
 	t.Run("TopicID returns ok=false before first Refresh", func(t *testing.T) {
@@ -143,12 +140,12 @@ func TestAgentPool_RefreshMultiTopic(t *testing.T) {
 
 		strategy := pool.Strategy()
 		for part := int32(0); part < numPartitions; part++ {
-			idA, ok := strategy.Primary(topicA, part)
-			require.True(t, ok)
-			assert.GreaterOrEqual(t, idA, int32(0))
-			idB, ok := strategy.Primary(topicB, part)
-			require.True(t, ok)
-			assert.GreaterOrEqual(t, idB, int32(0))
+			candsA := strategy.Candidates(topicA, part, 1)
+			require.NotEmpty(t, candsA)
+			assert.GreaterOrEqual(t, candsA[0].NodeID, int32(0))
+			candsB := strategy.Candidates(topicB, part, 1)
+			require.NotEmpty(t, candsB)
+			assert.GreaterOrEqual(t, candsB[0].NodeID, int32(0))
 		}
 	})
 
@@ -171,9 +168,9 @@ func TestAgentPool_RefreshMultiTopic(t *testing.T) {
 		_, err = pool.Refresh(context.Background())
 		require.NoError(t, err)
 		_, okB := pool.TopicID(topicB)
-		assert.False(t, okB, "deleted topic must be evicted")
+		assert.False(t, okB)
 		_, okA := pool.TopicID(topicA)
-		assert.True(t, okA, "remaining topic must still be tracked")
+		assert.True(t, okA)
 	})
 }
 
@@ -327,8 +324,7 @@ func TestAgentPool_StrategyConcurrent(t *testing.T) {
 			defer func() { done <- struct{}{} }()
 			strategy := pool.Strategy()
 			for part := int32(0); part < numPartitions; part++ {
-				_, _ = strategy.Secondary(topicName, part)
-				_, _ = strategy.Primary(topicName, part)
+				_ = strategy.Candidates(topicName, part, 2)
 			}
 		}()
 	}

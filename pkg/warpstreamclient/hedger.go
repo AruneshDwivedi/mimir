@@ -4,159 +4,364 @@ package warpstreamclient
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// HedgerConfig holds the dynamic hedging policy parameters.
+// HedgerConfig holds the Hedger-specific timing knobs. The health
+// classification thresholds (slow/faulty cutoffs, max-fraction guards)
+// live on HealthCheckConfig because they are shared with the Demoter.
 type HedgerConfig struct {
-	// SlowMultiplier marks the primary as "slow" if its window-average
-	// latency exceeds the cluster baseline by this factor.
-	SlowMultiplier float64
-
-	// MaxSlowFraction suppresses hedging when this fraction (or more) of
-	// agents is also slow — a widespread latency issue would be made
-	// worse by amplifying load.
-	MaxSlowFraction float64
-
-	// FaultyThreshold marks the primary as "faulty" if its error rate
-	// exceeds this absolute fraction (in [0,1]).
-	FaultyThreshold float64
-
-	// MaxFaultyFraction suppresses hedging when this fraction (or more) of
-	// agents is also faulty — a widespread error-rate issue would be made
-	// worse by amplifying load.
-	MaxFaultyFraction float64
-
 	// MinHedgeDelay is the floor on the dynamically-computed hedge delay.
 	// The delay is otherwise the cluster baseline latency.
 	MinHedgeDelay time.Duration
+
+	// MaxHedgeAgents caps how many per-partition candidates each leg
+	// walks before giving up on that partition. Across both legs (primary
+	// + secondary) a partition can be attempted on up to this many distinct
+	// agents in total; the two legs share the tried-history.
+	MaxHedgeAgents int
 }
 
-// Hedger is the layer that turns Warpstream's stateless-agent property
-// into actual reliability for produce traffic. In vanilla Kafka the same
-// ProduceRequest cannot be sent to two brokers — a Produce must go to the
-// partition leader, period — so a slow leader stalls the request until
-// either retries kick in or the timeout fires. Warpstream lets us race a
-// slow primary against a *different* agent because every agent can serve
-// every partition. This component owns that race.
+// Hedger orchestrates produce attempts across multiple agents for the
+// same batch of partitions. The whole "retry on a different agent,
+// possibly fire a hedge to race the primary, give up when
+// MaxHedgeAgents is reached" story lives here; the layer below
+// (TrackingProducer → KafkaDirectProducer) is a single per-attempt
+// produce with no retry of its own.
 //
-// The decision to actually hedge is dynamic, not unconditional. Issuing a
-// duplicate request always costs cluster CPU and bandwidth; doing it on
-// every request would multiply load by 2× even when the cluster is healthy.
-// The hedger consults the AgentStatsReader for two signals:
+// Mental model: ProduceSync fires the primary leg (a straight
+// passthrough to inner.ProduceSync) and then waits for one of three
+// outcomes:
 //
-//   - Per-agent latency vs. cluster baseline (SlowMultiplier).
-//   - Per-agent error rate vs. configured floor (FaultyThreshold).
+//  1. Primary returns first with full success → return its response
+//     verbatim. No hedging machinery is touched.
+//  2. Primary returns first with a failure or partial result → call
+//     runHedgingAttempts, which retries the partitions across other
+//     agents.
+//  3. The hedge timer fires before primary returns → call
+//     runHedgingAttemptsAndRaceWithPrimary, which runs the fallback
+//     waves alongside the still-in-flight primary and merges whichever
+//     finishes first.
 //
-// The hedge fires only when the *primary* looks worse than the cluster on
-// at least one axis. It is then suppressed when *too many* agents look bad
-// — a cluster-wide latency or error spike means hedging would amplify the
-// pain rather than route around a single bad agent. This is the difference
-// between "one node is sick, route around it" and "everyone is sick, don't
-// make it worse" and is the whole reason this lives in a dedicated layer
-// instead of being a fixed-delay hedge timer.
+// Per-partition fanout lives inside runHedgingAttempt: each wave picks
+// the next per-partition candidate (so partitions whose strategy
+// orderings differ end up at different agents in the same wave), groups
+// by chosen agent, and fans out concurrently through hedgeBuffer.
 //
-// There are two paths into the secondary leg:
+// Hedge-decision details:
+//   - shouldHedge consults the rolling per-agent stats (same window the
+//     Demoter uses via HealthCheckConfig) for primaryID specifically.
+//     When the primary is healthy and the cluster as a whole is healthy,
+//     hedge=false and we just wait for the primary synchronously.
+//   - anyProbeFor(primaryID) forces hedge=true delay=0: when the
+//     strategy surfaces primaryID as a AgentStateDemoted (a probe), we
+//     expect it to fail, so we don't pay the full delay before kicking
+//     off the fallback.
 //
-//   - The hedge timer expires first → fan out to per-partition secondaries
-//     (computed via PartitionAssignmentStrategy). The first leg to fully
-//     succeed wins; the loser's response is discarded.
-//   - The primary fails (with or without a hedge having fired) → fall
-//     through to the same fan-out as a retry. The Hedger therefore doubles
-//     as a full-request retry layer.
+// hedge_wins_total counts the timer-fired race: the fallback waves
+// completed before primary returned. (Pure cascade retries — primary
+// returned first with a failure — don't count.)
 //
-// The fan-out is all-or-nothing per Warpstream's request semantics: a
-// single Produce request to one agent either succeeds entirely or fails
-// entirely, so a sub-request error fails the whole fan-out leg. The
-// component records hedgeAttemptsTotal / hedgeWinsTotal so an operator can
-// tell at a glance whether hedging is helping or just adding load.
-//
-// Hedger does not record per-agent stats itself; the inner DirectProducer
-// must already be wrapped by a TrackingProducer so every leg, including
-// the discarded ones, contributes to the rolling latency/error window.
+// Inner must be wrapped by a TrackingProducer so every attempt —
+// primary and fallback — contributes to the rolling agent stats window.
 type Hedger struct {
 	inner    DirectProducer
 	tracker  AgentStatsReader
 	strategy PartitionAssignmentStrategy
+	health   HealthCheckConfig
 	cfg      HedgerConfig
 	metrics  *metrics
+
+	// hedgeBuffer batches per-wave per-agent groups across concurrent
+	// ProduceSync calls heading to the same agent. Its AgentFlushFunc is
+	// h.inner.ProduceSync directly, so hedge-origin flushes go straight
+	// through the DirectProducer chain without recursing into this Hedger.
+	hedgeBuffer *ClusterRecordBuffer
 }
 
-// NewHedger wraps inner with dynamic hedging. tracker provides read-only
-// stats; per-leg observations must already be recorded by a TrackingProducer
-// inside inner.
-func NewHedger(inner DirectProducer, tracker AgentStatsReader, strategy PartitionAssignmentStrategy, cfg HedgerConfig, m *metrics) *Hedger {
-	return &Hedger{
+// NewHedger wraps inner with the orchestration described on Hedger.
+func NewHedger(inner DirectProducer, tracker AgentStatsReader, strategy PartitionAssignmentStrategy, health HealthCheckConfig, cfg HedgerConfig, linger time.Duration, maxBatchBytes int32, m *metrics) *Hedger {
+	h := &Hedger{
 		inner:    inner,
 		tracker:  tracker,
 		strategy: strategy,
+		health:   health,
 		cfg:      cfg,
 		metrics:  m,
 	}
+	h.hedgeBuffer = NewClusterRecordBuffer(linger, maxBatchBytes, func(ctx context.Context, nodeID int32, parts []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+		// DirectProducer takes unrouted partitions (the nodeID is specified separately), so we strip the routing.
+		return inner.ProduceSync(ctx, nodeID, unrouteTopicPartitionRecords(parts))
+	}, m)
+	return h
 }
 
-// Produce sends req to primaryID, optionally racing a per-partition fan-out
-// when the primary looks slow, and falling back to the same fan-out as a
-// retry on primary failure. Implements DirectProducer.
-func (h *Hedger) Produce(ctx context.Context, primaryID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) {
-	delay, hedge := h.shouldHedge(time.Now(), primaryID)
+// Close releases the hedge buffer's resources, draining any pending hedge
+// legs. Safe to call multiple times.
+func (h *Hedger) Close() {
+	h.hedgeBuffer.Close()
+}
 
-	// The primary leg may outlive this function (e.g. when the fanout wins
-	// the race); cancellation is the caller's ctx. The buffered channel
-	// guarantees the goroutine doesn't block on send when its result is no
-	// longer awaited.
-	primaryCh := make(chan directProduceResult, 1)
-	go func() {
-		resp, err := h.inner.Produce(ctx, primaryID, req)
-		primaryCh <- directProduceResult{resp: resp, err: err}
-	}()
+// ProduceSync resolves every partition to a terminal outcome and returns a
+// single merged ProduceResponse encoding each partition's outcome.
+func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartitions []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+	if len(routedPartitions) == 0 {
+		return &kmsg.ProduceResponse{}, nil
+	}
 
-	if hedge {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case primary := <-primaryCh:
-			if primary.err == nil {
-				return primary.resp, nil
-			}
-			// Primary failed before the hedge timer — fall through to fanout retry.
-			return h.fanoutToSecondaryAgents(ctx, req, bufferedPrimary(primary))
-		case <-timer.C:
-			return h.fanoutToSecondaryAgents(ctx, req, primaryCh)
+	// All routed partitions in one call must share primaryID — the buffer
+	// bins by destination nodeID. A mismatch is a routing bug.
+	for _, p := range routedPartitions {
+		if p.nodeID != primaryID {
+			return nil, fmt.Errorf("hedger: partition %s/%d routed to nodeID=%d but primaryID=%d", p.topic, p.partition, p.nodeID, primaryID)
 		}
 	}
 
-	primary := <-primaryCh
-	if primary.err == nil {
-		return primary.resp, nil
+	// Check the hedging delay to apply to this request.
+	delay, shouldHedge := h.shouldHedge(time.Now(), primaryID, routedPartitions)
+
+	// The rest of the Hedger works with unrouted partitions, because it will be
+	// responsible to route partitions to other candidate agents during hedging
+	// and retries.
+	partitions := unrouteTopicPartitionRecords(routedPartitions)
+
+	// workCtx scopes both the primary and any hedge waves to this single
+	// ProduceSync call. Canceling it (fallback wins, or function returns)
+	// unwinds in-flight attempts at the next ctx check instead of letting
+	// them run out their per-attempt deadline.
+	workCtx, cancelWorkCtx := context.WithCancel(ctx)
+	defer cancelWorkCtx()
+
+	// Primary leg: straight passthrough to inner.ProduceSync. The result
+	// lands on primaryCh whenever the call completes; the buffered slot
+	// guarantees the goroutine doesn't block on send when ProduceSync has
+	// already moved on to the fallback path.
+	primaryCh := make(chan produceResult, 1)
+	go func() {
+		resp, err := h.inner.ProduceSync(workCtx, primaryID, partitions)
+		primaryCh <- produceResult{resp: resp, err: err}
+	}()
+
+	candidates := newHedgerCandidates(h.strategy, h.cfg.MaxHedgeAgents)
+
+	if shouldHedge {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+
+		select {
+		case primaryResult := <-primaryCh:
+			if primaryResult.succeeded() {
+				return primaryResult.resp, nil
+			}
+
+			hedgingResult := h.runHedgingAttempts(workCtx, primaryID, partitions, candidates)
+			result := selectProduceResult(primaryResult, hedgingResult)
+			return result.resp, result.err
+		case <-timer.C:
+			result := h.runHedgingAttemptsAndRaceWithPrimary(workCtx, primaryID, partitions, candidates, primaryCh)
+			return result.resp, result.err
+		}
 	}
-	return h.fanoutToSecondaryAgents(ctx, req, bufferedPrimary(primary))
+
+	// No hedging — wait for the primary synchronously.
+	primaryResult := <-primaryCh
+	if primaryResult.succeeded() {
+		return primaryResult.resp, nil
+	}
+
+	// The primary has failed. Try secondaries.
+	hedgingResult := h.runHedgingAttempts(workCtx, primaryID, partitions, candidates)
+	result := selectProduceResult(primaryResult, hedgingResult)
+	return result.resp, result.err
+}
+
+// runHedgingAttemptsAndRaceWithPrimary races the hedge fallback against
+// the in-flight primary; the first to produce a usable outcome wins.
+// workCtx scopes both legs and is cancelled by the caller's deferred
+// cancel as soon as this function returns, which unwinds the losing leg.
+func (h *Hedger) runHedgingAttemptsAndRaceWithPrimary(workCtx context.Context, primaryID int32, partitions []topicPartitionRecords, candidates *hedgerCandidates, primaryCh <-chan produceResult) produceResult {
+	fallbackCh := make(chan produceResult, 1)
+	go func() {
+		fallbackCh <- h.runHedgingAttempts(workCtx, primaryID, partitions, candidates)
+	}()
+
+	// Either side's "wait for the other" branch is bounded: both legs
+	// ultimately call KafkaDirectProducer.ProduceSync, which wraps its
+	// Broker.Request in a per-attempt deadline (ProduceRequestTimeout +
+	// overhead), so primaryCh and fallbackCh always fire in finite time.
+	select {
+	case primaryResult := <-primaryCh:
+		if primaryResult.succeeded() {
+			// We don't wait for the fallback goroutine here — fallbackCh
+			// is buffered (1) so the goroutine self-drains and exits on
+			// its next ctx check after the caller's defer cancels workCtx.
+			return primaryResult
+		}
+		// Primary failed; the fallback's view supersedes primary's
+		// (per-partition errors are equivalent or richer there).
+		return selectProduceResult(primaryResult, <-fallbackCh)
+	case fallbackResult := <-fallbackCh:
+		if fallbackResult.succeeded() {
+			return fallbackResult
+		}
+		// Fallback failed (e.g. exhausted candidates) — the primary may
+		// still produce a usable outcome, so let it finish.
+		return selectProduceResult(<-primaryCh, fallbackResult)
+	}
+}
+
+// runHedgingAttempts runs the per-partition retry loop across other
+// agents, returning when every partition is resolved, has exhausted
+// MaxHedgeAgents, or ctx is canceled.
+func (h *Hedger) runHedgingAttempts(workCtx context.Context, primaryID int32, partitions []topicPartitionRecords, candidates *hedgerCandidates) (result produceResult) {
+	h.metrics.hedgeAttemptsTotal.Inc()
+	// Count a win only when the result is successful AND we weren't
+	// preempted by ctx cancellation (e.g. the racing variant aborting
+	// the fallback because the primary won).
+	defer func() {
+		if result.succeeded() && workCtx.Err() == nil {
+			h.metrics.hedgeWinsTotal.Inc()
+		}
+	}()
+
+	acc, err := newProduceResultAccumulator(partitions)
+	if err != nil {
+		// Duplicate (topic, partition) in the input — caller (the
+		// cluster buffer) violated its bin-by-partition invariant.
+		// Surface so the bug isn't silenced.
+		return produceResult{err: err}
+	}
+
+	// tried lives outside the accumulator: it's strategy/retry concern,
+	// not response-merging concern. Pre-seed with primaryID so the
+	// fallback never picks the agent that already failed.
+	tried := make(map[topicPartition][]int32, len(partitions))
+	for _, p := range partitions {
+		tried[topicPartition{topic: p.topic, partition: p.partition}] = []int32{primaryID}
+	}
+
+	for workCtx.Err() == nil && h.runHedgingAttempt(workCtx, acc, tried, candidates) {
+	}
+
+	// If the caller's ctx was canceled mid-loop, surface that directly:
+	// the work was preempted, not exhausted. We still want the merged
+	// per-partition state, so we keep acc.result()'s resp.
+	result = acc.result()
+	if ctxErr := workCtx.Err(); ctxErr != nil {
+		result.err = ctxErr
+	}
+	return result
+}
+
+// runHedgingAttempt runs one wave of the per-partition retry loop,
+// fanning out per agent. The returned more reports whether the caller
+// should iterate again — false when no further work would change the
+// outcome (every partition resolved, accumulator aborted, a partition
+// exhausted candidates, or ctx canceled mid-wave).
+func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAccumulator, tried map[topicPartition][]int32, candidates *hedgerCandidates) (canRetry bool) {
+	pending := acc.remaining()
+	if len(pending) == 0 {
+		return false
+	}
+
+	// Pick the next candidate per partition; group by chosen agent.
+	// If any partition has exhausted its candidates we stop the whole
+	// loop: the batch can never produce every partition successfully, so
+	// further waves on the remaining partitions waste effort. Pending
+	// partitions will surface as per-partition errors in result().
+	groups := map[int32][]topicPartitionRecords{}
+	for _, p := range pending {
+		tp := topicPartition{topic: p.topic, partition: p.partition}
+
+		// Hard cap on distinct agents tried per partition. Needed because
+		// Candidates() may surface a different set across waves (pool
+		// refresh, probe rotation, ordering changes) so the per-call
+		// MaxHedgeAgents limit alone doesn't bound the total.
+		if len(tried[tp]) >= h.cfg.MaxHedgeAgents {
+			return false
+		}
+
+		var (
+			next  int32
+			found bool
+		)
+		for _, c := range candidates.fetch(tp) {
+			if !slices.Contains(tried[tp], c.NodeID) {
+				next = c.NodeID
+				found = true
+				break
+			}
+		}
+
+		// We exhausted all candidates for this partition. We give up.
+		if !found {
+			return false
+		}
+
+		tried[tp] = append(tried[tp], next)
+		groups[next] = append(groups[next], p)
+	}
+
+	// Wave-local workCtx so we can short-circuit the wait the moment the
+	// batch is fully resolved (or aborted). Cancellation flows through
+	// hedgeBuffer.Add's ctx-watch, making slow agents fire their legDone
+	// with ctx.Err() instead of blocking us on their actual flush.
+	attemptCtx, cancel := context.WithCancel(workCtx)
+	defer cancel()
+
+	// hedgeBuffer.Add is async: issue every group's Add then collect
+	// outcomes on a shared channel. One slot per group; sync.Once gates
+	// legDone so each group sends at most once. The buffered capacity
+	// ensures a late legDone (e.g. fired after we returned because the
+	// batch resolved early) never blocks the deliverer.
+	results := make(chan produceResult, len(groups))
+	for agent, parts := range groups {
+		var once sync.Once
+		legDone := func(resp *kmsg.ProduceResponse, err error) {
+			once.Do(func() { results <- produceResult{resp: resp, err: err} })
+		}
+		h.hedgeBuffer.Add(attemptCtx, newMultiRoutedTopicPartitionRecords(parts, agent, legDone))
+	}
+
+	for remaining := len(groups); remaining > 0; remaining-- {
+		select {
+		case res := <-results:
+			acc.accumulate(res)
+			if isDone, _ := acc.done(); isDone {
+				// Either every partition resolved or a non-retriable
+				// err aborted the batch — either way, no further wave
+				// would change the outcome.
+				return false
+			}
+		case <-attemptCtx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 // shouldHedge returns the hedge delay (and whether to hedge) for primaryID.
-// Suppresses when stats are missing, when the primary is healthy, or when
-// the cluster as a whole is unhealthy — see the Hedger doc for the why.
-func (h *Hedger) shouldHedge(now time.Time, primaryID int32) (time.Duration, bool) {
+func (h *Hedger) shouldHedge(now time.Time, primaryID int32, partitions []routedTopicPartitionRecords) (time.Duration, bool) {
+	// Probe routing: trust the routing-time nodeState. Re-querying the
+	// strategy would consume another probe slot through the Demoter.
+	for _, p := range partitions {
+		if p.nodeID == primaryID && p.nodeState == AgentStateDemoted {
+			return 0, true
+		}
+	}
+
 	primary, ok := h.tracker.AgentStats(now, primaryID)
 	if !ok {
 		return 0, false
 	}
 
-	cluster, ok := h.tracker.ClusterStats(now, h.cfg.SlowMultiplier, h.cfg.FaultyThreshold)
-	if !ok {
-		return 0, false
-	}
-
-	primarySlow := primary.Latency > cluster.SlowThreshold
-	// Suppress error-rate noise on low-volume agents: with N requests the
-	// smallest non-zero rate is 1/N, so a single error trips any threshold
-	// finer than that. Require N >= ceil(1/FaultyThreshold) before the
-	// faulty signal is trustworthy.
-	primaryFaulty := primary.RequestCount >= errorRateMinRequests(h.cfg.FaultyThreshold) &&
-		primary.ErrorRate > cluster.FaultyThreshold
-	if !primarySlow && !primaryFaulty {
+	clusterStats, hasClusterStats := h.tracker.ClusterStats(now, h.health.SlowMultiplier, h.health.FaultyThreshold)
+	if !hasClusterStats {
 		return 0, false
 	}
 
@@ -167,88 +372,57 @@ func (h *Hedger) shouldHedge(now time.Time, primaryID int32) (time.Duration, boo
 	// MaxFaultyFraction even though hedging to the only healthy agent is
 	// exactly what we want. At large N the configured fraction dominates
 	// (1/N is tiny) so this is a no-op in production-sized clusters.
-	if cluster.SlowFraction > maxFractionFloor(h.cfg.MaxSlowFraction, cluster.SlowContributorsCount) {
+	if clusterStats.SlowFraction > maxFractionFloor(h.health.MaxSlowFraction, clusterStats.SlowContributorsCount) {
 		return 0, false
 	}
-	if cluster.FaultyFraction > maxFractionFloor(h.cfg.MaxFaultyFraction, cluster.FaultyContributorsCount) {
+	if clusterStats.FaultyFraction > maxFractionFloor(h.health.MaxFaultyFraction, clusterStats.FaultyContributorsCount) {
 		return 0, false
 	}
 
-	return max(cluster.BaselineLatency, h.cfg.MinHedgeDelay), true
-}
+	primarySlow := primary.Latency > clusterStats.SlowThreshold
+	// Suppress error-rate noise on low-volume agents: with N requests the
+	// smallest non-zero rate is 1/N, so a single error trips any threshold
+	// finer than that. Require N >= ceil(1/FaultyThreshold) before the
+	// faulty signal is trustworthy.
+	primaryFaulty := primary.RequestCount >= errorRateMinRequests(h.health.FaultyThreshold) && primary.ErrorRate > clusterStats.FaultyThreshold
 
-// fanoutToSecondaryAgents splits req across per-partition secondaries and
-// races the fan-out against primaryCh; first full success wins. All-or-
-// nothing per leg. If req can't be split (no secondary for some partition)
-// the primary's outcome is returned alone. On both-fail the primary error
-// is returned and the fan-out error is discarded.
-func (h *Hedger) fanoutToSecondaryAgents(ctx context.Context, req *kmsg.ProduceRequest, primaryCh <-chan directProduceResult) (*kmsg.ProduceResponse, error) {
-	// Split the request to per-secondary agent requests.
-	secondaryReqs, err := splitProduceRequestToSecondaryAgents(req, h.strategy)
-	if err != nil {
-		// No fanout possible; just wait for the primary.
-		primary := <-primaryCh
-		return primary.resp, primary.err
+	baseline := clusterStats.BaselineLatency
+	if !primarySlow && !primaryFaulty {
+		// Healthy primary: hedge anyway but with a longer delay so we don't
+		// stampede the cluster. SlowMultiplier represents "how much above
+		// baseline counts as slow", so it's the natural ceiling — at that
+		// point the primary would have been classified as slow anyway.
+		baseline = time.Duration(float64(baseline) * h.health.SlowMultiplier)
 	}
 
-	h.metrics.hedgeAttemptsTotal.Inc()
-
-	// Fan out the requests to secondary agents.
-	secondaryCh := make(chan directProduceResult, len(secondaryReqs))
-	for secondaryID, secondaryReq := range secondaryReqs {
-		go func(secondaryID int32, secondaryReq *kmsg.ProduceRequest) {
-			resp, err := h.inner.Produce(ctx, secondaryID, secondaryReq)
-			secondaryCh <- directProduceResult{resp: resp, err: err}
-		}(secondaryID, secondaryReq)
-	}
-
-	var (
-		primaryErr     error
-		secondaryErr   error
-		secondaryResps = make([]*kmsg.ProduceResponse, 0, len(secondaryReqs))
-	)
-
-	// Iterate until BOTH primary and secondary have errored: any success on
-	// either leg returns inline, so the only reason the loop falls through to
-	// the bottom is that there is nothing left to wait for.
-	for primaryErr == nil || secondaryErr == nil {
-		select {
-		case primaryRes := <-primaryCh:
-			if primaryRes.err == nil {
-				return primaryRes.resp, nil
-			}
-			primaryErr = primaryRes.err
-		case secondaryRes := <-secondaryCh:
-			if secondaryRes.err != nil {
-				secondaryErr = secondaryRes.err
-				continue
-			}
-			secondaryResps = append(secondaryResps, secondaryRes.resp)
-			if len(secondaryResps) == len(secondaryReqs) {
-				h.metrics.hedgeWinsTotal.Inc()
-				return mergeProduceResponses(secondaryResps), nil
-			}
-		}
-	}
-	return nil, primaryErr
+	return max(baseline, h.cfg.MinHedgeDelay), true
 }
 
-// directProduceResult carries the outcome of a single inner.Produce call
-// through the channels the orchestration uses internally. It serves both
-// "primary leg" and "fanout sub-leg / aggregate" outcomes — they all carry
-// the same data shape (response + error).
-type directProduceResult struct {
-	resp *kmsg.ProduceResponse
-	err  error
+// hedgerCandidates memoizes strategy.Candidates() per (topic, partition)
+// for the duration of one Hedger.ProduceSync, so every wave sees the same
+// list. Re-querying would re-consume a Demoter probe slot or surface a
+// different set across waves. Not safe for concurrent use.
+type hedgerCandidates struct {
+	strategy       PartitionAssignmentStrategy
+	maxHedgeAgents int
+	cache          map[topicPartition][]Agent
 }
 
-// bufferedPrimary returns a 1-buffered channel preloaded with primary so it
-// can be passed to fanoutToSecondaryAgents in cases where the primary leg has
-// already completed before the fanout was dispatched.
-func bufferedPrimary(primary directProduceResult) <-chan directProduceResult {
-	ch := make(chan directProduceResult, 1)
-	ch <- primary
-	return ch
+func newHedgerCandidates(s PartitionAssignmentStrategy, maxHedgeAgents int) *hedgerCandidates {
+	return &hedgerCandidates{
+		strategy:       s,
+		maxHedgeAgents: maxHedgeAgents,
+		cache:          map[topicPartition][]Agent{},
+	}
+}
+
+func (h *hedgerCandidates) fetch(tp topicPartition) []Agent {
+	if cached, ok := h.cache[tp]; ok {
+		return cached
+	}
+	list := h.strategy.Candidates(tp.topic, tp.partition, h.maxHedgeAgents)
+	h.cache[tp] = list
+	return list
 }
 
 // maxFractionFloor returns max(configured, 1/contributors) so a single bad

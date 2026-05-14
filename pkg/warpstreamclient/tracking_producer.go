@@ -22,10 +22,13 @@ func NewTrackingProducer(inner DirectProducer, tracker AgentStatsTracker) *Track
 	return &TrackingProducer{inner: inner, tracker: tracker}
 }
 
-// Produce implements DirectProducer.
-func (p *TrackingProducer) Produce(ctx context.Context, nodeID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) {
+// ProduceSync implements DirectProducer.
+func (p *TrackingProducer) ProduceSync(ctx context.Context, nodeID int32, partitions []topicPartitionRecords) (*kmsg.ProduceResponse, error) {
 	start := time.Now()
-	resp, err := p.inner.Produce(ctx, nodeID, req)
-	p.tracker.TrackAgentRequest(time.Now(), nodeID, time.Since(start), err)
+	resp, err := p.inner.ProduceSync(ctx, nodeID, partitions)
+	// Use produceResult.error() so the tracked error is consistent with what
+	// the Hedger sees: per-partition response codes count as agent errors,
+	// not just transport-level failures.
+	p.tracker.TrackAgentRequest(time.Now(), nodeID, time.Since(start), produceResult{resp: resp, err: err}.error())
 	return resp, err
 }

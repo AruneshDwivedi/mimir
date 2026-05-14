@@ -127,9 +127,52 @@ func groupByPartition(records []*kgo.Record) map[int32][]*kgo.Record {
 func parseProduceResponse(resp *kmsg.ProduceResponse) error {
 	for i := range resp.Topics {
 		for j := range resp.Topics[i].Partitions {
-			if code := resp.Topics[i].Partitions[j].ErrorCode; code != 0 {
+			if code := resp.Topics[i].Partitions[j].ErrorCode; code != kerrNoError {
 				return kerr.ErrorForCode(code)
 			}
+		}
+	}
+	return nil
+}
+
+// partitionErrorsFromResp returns a map of (topic, partition) → error for
+// every partition with a non-zero ErrorCode in resp. Partitions missing from
+// the map were either successful or not reported. Used by the flush handler
+// to decide which records succeeded and which need re-buffering.
+func partitionErrorsFromResp(resp *kmsg.ProduceResponse) map[topicPartition]error {
+	if resp == nil {
+		return nil
+	}
+	out := make(map[topicPartition]error)
+	for _, t := range resp.Topics {
+		for _, p := range t.Partitions {
+			if p.ErrorCode != kerrNoError {
+				out[topicPartition{topic: t.Topic, partition: p.Partition}] = kerr.ErrorForCode(p.ErrorCode)
+			}
+		}
+	}
+	return out
+}
+
+// partitionErrorFromResp returns the error reported for (topic, partition) in
+// resp, or nil if not present or success. Allocation-free fast path used
+// when only one partition's outcome is needed.
+func partitionErrorFromResp(resp *kmsg.ProduceResponse, topic string, partition int32) error {
+	if resp == nil {
+		return nil
+	}
+	for _, t := range resp.Topics {
+		if t.Topic != topic {
+			continue
+		}
+		for _, p := range t.Partitions {
+			if p.Partition != partition {
+				continue
+			}
+			if p.ErrorCode == kerrNoError {
+				return nil
+			}
+			return kerr.ErrorForCode(p.ErrorCode)
 		}
 	}
 	return nil

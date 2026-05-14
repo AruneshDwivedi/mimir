@@ -34,30 +34,19 @@ type Config struct {
 	// boundary by KafkaDirectProducer.
 	DirectProducer KafkaDirectProducerConfig
 
-	// Retry holds the retry behaviour layered on top of DirectProducer.
-	Retry RetryingProducerConfig
+	// HealthCheck holds the shared "is this agent unhealthy?" thresholds
+	// consumed by both the Hedger (hedging decisions) and the Demoter
+	// (demotion decisions). Having a single source of truth here keeps
+	// the two components aligned on what "slow" and "faulty" mean.
+	HealthCheck HealthCheckConfig
 
-	// HedgeSlowMultiplier triggers hedging when an agent's window-average
-	// latency exceeds the cluster baseline multiplied by this value. Must be >= 1.
-	HedgeSlowMultiplier float64
+	// Hedger holds the Hedger-specific timing knobs (hedge delay, max
+	// fallback agents). Health thresholds live on HealthCheck.
+	Hedger HedgerConfig
 
-	// HedgeMaxSlowFraction suppresses hedging when the fraction of slow agents
-	// exceeds this value, indicating a cluster-wide issue rather than a single
-	// slow agent.
-	HedgeMaxSlowFraction float64
-
-	// HedgeFaultyThreshold marks an agent as "faulty" when its observed error
-	// rate over the window exceeds this value (in [0, 1]).
-	HedgeFaultyThreshold float64
-
-	// HedgeMaxFaultyFraction suppresses hedging when the fraction of faulty
-	// agents exceeds this value, indicating a cluster-wide issue rather than a
-	// single faulty agent.
-	HedgeMaxFaultyFraction float64
-
-	// HedgeMinDelay is the floor on the dynamically computed hedge delay (the
-	// hedge fires after max(cluster baseline latency, HedgeMinDelay)).
-	HedgeMinDelay time.Duration
+	// Demoter holds the Demoter-specific knobs (probe interval). Health
+	// thresholds live on HealthCheck.
+	Demoter DemoterConfig
 
 	// ClusterStatsTTL is how long a cluster-wide stats snapshot is reused
 	// before being recomputed. Per-agent stats are not cached.
@@ -92,20 +81,17 @@ func (c *Config) Validate() error {
 	if c.TLSEnabled && c.TLSConfig == nil {
 		return errors.New("TLS config must be set when TLS is enabled")
 	}
-	if c.HedgeSlowMultiplier < 1 {
-		return errors.New("hedge slow multiplier must be >= 1")
+	if err := c.HealthCheck.Validate(); err != nil {
+		return fmt.Errorf("health check: %w", err)
 	}
-	if c.HedgeMaxSlowFraction < 0 || c.HedgeMaxSlowFraction > 1 {
-		return errors.New("hedge max slow fraction must be between 0 and 1")
-	}
-	if c.HedgeFaultyThreshold < 0 || c.HedgeFaultyThreshold > 1 {
-		return errors.New("hedge faulty threshold must be between 0 and 1")
-	}
-	if c.HedgeMaxFaultyFraction < 0 || c.HedgeMaxFaultyFraction > 1 {
-		return errors.New("hedge max faulty fraction must be between 0 and 1")
-	}
-	if c.HedgeMinDelay < 0 {
+	if c.Hedger.MinHedgeDelay < 0 {
 		return errors.New("hedge min delay must be non-negative")
+	}
+	if c.Hedger.MaxHedgeAgents < 1 {
+		return errors.New("hedge max agents must be >= 1")
+	}
+	if err := c.Demoter.Validate(); err != nil {
+		return fmt.Errorf("demoter: %w", err)
 	}
 	if c.ClusterStatsTTL <= 0 {
 		return errors.New("cluster stats TTL must be positive")
@@ -115,9 +101,6 @@ func (c *Config) Validate() error {
 	}
 	if err := c.DirectProducer.Validate(); err != nil {
 		return fmt.Errorf("direct producer: %w", err)
-	}
-	if err := c.Retry.Validate(); err != nil {
-		return fmt.Errorf("retry: %w", err)
 	}
 	return nil
 }

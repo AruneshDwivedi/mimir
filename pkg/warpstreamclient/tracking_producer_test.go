@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -51,7 +52,7 @@ func TestTrackingProducer_Produce(t *testing.T) {
 		tr := &recordingTracker{}
 		tp := NewTrackingProducer(inner, tr)
 
-		_, err := tp.Produce(context.Background(), 7, &kmsg.ProduceRequest{})
+		_, err := tp.ProduceSync(context.Background(), 7, nil)
 		require.NoError(t, err)
 
 		require.Len(t, tr.calls, 1)
@@ -67,7 +68,7 @@ func TestTrackingProducer_Produce(t *testing.T) {
 		tr := &recordingTracker{}
 		tp := NewTrackingProducer(inner, tr)
 
-		_, err := tp.Produce(context.Background(), 3, &kmsg.ProduceRequest{})
+		_, err := tp.ProduceSync(context.Background(), 3, nil)
 		require.ErrorIs(t, err, boom)
 
 		require.Len(t, tr.calls, 1)
@@ -75,13 +76,33 @@ func TestTrackingProducer_Produce(t *testing.T) {
 		assert.ErrorIs(t, tr.calls[0].err, boom)
 	})
 
+	t.Run("records per-partition error code as agent error", func(t *testing.T) {
+		inner := newMockDirectProducer()
+		resp := kmsg.NewPtrProduceResponse()
+		resp.Topics = []kmsg.ProduceResponseTopic{{
+			Topic: "t",
+			Partitions: []kmsg.ProduceResponseTopicPartition{
+				{Partition: 0, ErrorCode: kerr.NotLeaderForPartition.Code},
+			},
+		}}
+		inner.respFn = func(int32, []topicPartitionRecords) (*kmsg.ProduceResponse, error) { return resp, nil }
+		tr := &recordingTracker{}
+		tp := NewTrackingProducer(inner, tr)
+
+		_, err := tp.ProduceSync(context.Background(), 5, nil)
+		require.NoError(t, err)
+
+		require.Len(t, tr.calls, 1)
+		assert.ErrorIs(t, tr.calls[0].err, kerr.NotLeaderForPartition)
+	})
+
 	t.Run("forwards inner response unchanged", func(t *testing.T) {
 		inner := newMockDirectProducer()
 		want := kmsg.NewPtrProduceResponse()
-		inner.respFn = func(int32, *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) { return want, nil }
+		inner.respFn = func(int32, []topicPartitionRecords) (*kmsg.ProduceResponse, error) { return want, nil }
 		tp := NewTrackingProducer(inner, &recordingTracker{})
 
-		got, err := tp.Produce(context.Background(), 1, &kmsg.ProduceRequest{})
+		got, err := tp.ProduceSync(context.Background(), 1, nil)
 		require.NoError(t, err)
 		assert.Same(t, want, got)
 	})

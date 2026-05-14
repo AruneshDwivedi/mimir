@@ -8,15 +8,21 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// DirectProducer produces to a specific Warpstream agent by its Kafka NodeID.
-// Implementations must be safe for concurrent use.
+// DirectProducer produces partitions to a specific Warpstream agent by its
+// Kafka NodeID. Implementations must be safe for concurrent use. The wire
+// encoding of partitions into a ProduceRequest happens at the lowest layer
+// (KafkaDirectProducer); upper layers just shuffle partition groups around.
+//
+// The signature takes bare topicPartitionRecords (without nodeID, done,
+// or nodeState) so the "which agent does this batch go to" decision lives
+// in exactly one place — the nodeID parameter — and the function cannot
+// be called with a mismatched per-RTP nodeID.
 type DirectProducer interface {
-	Produce(ctx context.Context, nodeID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error)
+	ProduceSync(ctx context.Context, nodeID int32, partitions []topicPartitionRecords) (*kmsg.ProduceResponse, error)
 }
 
 // KafkaDirectProducerConfig holds the per-request timings for
@@ -45,23 +51,42 @@ func (c *KafkaDirectProducerConfig) Validate() error {
 	return nil
 }
 
-// KafkaDirectProducer implements DirectProducer using kgo.Client.
-// Per-request timing is enforced here, not at a higher layer.
+// KafkaDirectProducer implements DirectProducer using kgo.Client. Wire
+// encoding (buildMultiTopicProduceRequest) and per-request timing are
+// enforced here, not at a higher layer.
 //
 // This is the only type in this package that depends on kgo.Client directly.
 type KafkaDirectProducer struct {
 	client  *kgo.Client
+	topicID func(string) ([16]byte, bool)
+	version int16
 	cfg     KafkaDirectProducerConfig
 	metrics *metrics
+
+	// onProduceResponse is a generic post-response hook invoked after
+	// broker.Request returns and before the response is propagated up
+	// the chain. The hook receives the per-attempt ctx, the response (may
+	// be nil on transport error) and the error. Used by tests to inject
+	// behavior such as artificial latency. Production code leaves it nil.
+	onProduceResponse func(ctx context.Context, nodeID int32, resp *kmsg.ProduceResponse, err error)
 }
 
 // NewKafkaDirectProducer returns a KafkaDirectProducer backed by client.
-func NewKafkaDirectProducer(client *kgo.Client, cfg KafkaDirectProducerConfig, m *metrics) *KafkaDirectProducer {
-	return &KafkaDirectProducer{client: client, cfg: cfg, metrics: m}
+// topicID resolves a topic name to its Kafka UUID at request-build time.
+func NewKafkaDirectProducer(client *kgo.Client, topicID func(string) ([16]byte, bool), version int16, cfg KafkaDirectProducerConfig, m *metrics) *KafkaDirectProducer {
+	return &KafkaDirectProducer{client: client, topicID: topicID, version: version, cfg: cfg, metrics: m}
 }
 
-// Produce implements DirectProducer.
-func (s *KafkaDirectProducer) Produce(ctx context.Context, nodeID int32, req *kmsg.ProduceRequest) (*kmsg.ProduceResponse, error) {
+// ProduceSync implements DirectProducer.
+func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, nodeID int32, partitions []topicPartitionRecords) (*kmsg.ProduceResponse, error) {
+	var records []*kgo.Record
+	for _, p := range partitions {
+		records = append(records, p.records...)
+	}
+	req, err := buildMultiTopicProduceRequest(s.version, s.topicID, records)
+	if err != nil {
+		return nil, err
+	}
 	req.SetTimeout(int32(s.cfg.ProduceRequestTimeout.Milliseconds()))
 
 	attemptCtx, cancel := context.WithTimeout(ctx, s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
@@ -71,43 +96,30 @@ func (s *KafkaDirectProducer) Produce(ctx context.Context, nodeID int32, req *km
 	// loop stays out of the way: retries are owned by the caller.
 	s.metrics.produceRequestsTotal.Inc()
 	resp, err := s.client.Broker(int(nodeID)).Request(attemptCtx, req)
+
+	// Decode the response up front so the hook always observes the same
+	// typed value the caller would see.
+	var pr *kmsg.ProduceResponse
+	if err == nil {
+		var ok bool
+		pr, ok = resp.(*kmsg.ProduceResponse)
+		if !ok {
+			s.metrics.produceRequestsFailedTotal.WithLabelValues("unknown").Inc()
+			return nil, fmt.Errorf("unexpected response type %T", resp)
+		}
+	}
+
+	if s.onProduceResponse != nil {
+		s.onProduceResponse(attemptCtx, nodeID, pr, err)
+		// The hook may have slept past the attempt deadline.
+		if ctxErr := attemptCtx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
+
 	if err != nil {
-		s.metrics.produceRequestsFailedTotal.WithLabelValues(getProduceErrClass(err).reason).Inc()
+		s.metrics.produceRequestsFailedTotal.WithLabelValues(getProduceResultErr(err).reason).Inc()
 		return nil, err
 	}
-	pr, ok := resp.(*kmsg.ProduceResponse)
-	if !ok {
-		s.metrics.produceRequestsFailedTotal.WithLabelValues("unknown").Inc()
-		return nil, fmt.Errorf("unexpected response type %T", resp)
-	}
 	return pr, nil
-}
-
-// produceErrClass is the output of getProduceErrClass: a stable reason label
-// for metrics plus a flag for whether the retry layer should try again.
-type produceErrClass struct {
-	reason    string
-	retriable bool
-}
-
-// getProduceErrClass categorises err.
-func getProduceErrClass(err error) produceErrClass {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return produceErrClass{reason: "canceled", retriable: false}
-	case errors.Is(err, context.DeadlineExceeded):
-		return produceErrClass{reason: "timeout", retriable: true}
-	case kerr.IsRetriable(err):
-		return produceErrClass{reason: "kafka_retriable_error", retriable: true}
-	case kgo.IsRetryableBrokerErr(err):
-		return produceErrClass{reason: "transport", retriable: true}
-	}
-	// Distinguish a known-but-non-retriable kerr error (MessageTooLarge,
-	// auth, etc.) from anything else. Unknown errors stay non-retriable: we
-	// don't know whether retrying is safe, and the conservative choice is to
-	// surface the error rather than spin.
-	if kerrErr := (*kerr.Error)(nil); errors.As(err, &kerrErr) {
-		return produceErrClass{reason: "kafka_non_retriable_error", retriable: false}
-	}
-	return produceErrClass{reason: "unknown", retriable: false}
 }

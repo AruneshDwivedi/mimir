@@ -12,27 +12,29 @@ import (
 
 func TestConfig_Validate(t *testing.T) {
 	validBase := Config{
-		Address:                 []string{"localhost:9092"},
-		Topic:                   "mimir-ingest",
-		DialTimeout:             2 * time.Second,
-		WriteTimeout:            10 * time.Second,
-		MaxBatchBytes:           16_000_000,
-		HedgeSlowMultiplier:     2.0,
-		HedgeMaxSlowFraction:    0.3,
-		HedgeFaultyThreshold:    0.05,
-		HedgeMaxFaultyFraction:  0.3,
-		HedgeMinDelay:           10 * time.Millisecond,
+		Address:       []string{"localhost:9092"},
+		Topic:         "mimir-ingest",
+		DialTimeout:   2 * time.Second,
+		WriteTimeout:  10 * time.Second,
+		MaxBatchBytes: 16_000_000,
+		HealthCheck: HealthCheckConfig{
+			SlowMultiplier:    2.0,
+			MaxSlowFraction:   0.3,
+			FaultyThreshold:   0.05,
+			MaxFaultyFraction: 0.3,
+		},
+		Hedger: HedgerConfig{
+			MinHedgeDelay:  10 * time.Millisecond,
+			MaxHedgeAgents: 3,
+		},
+		Demoter: DemoterConfig{
+			ProbeInterval: time.Second,
+		},
 		ClusterStatsTTL:         time.Second,
 		MetadataRefreshInterval: 10 * time.Second,
 		DirectProducer: KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         2 * time.Second,
 			ProduceRequestTimeoutOverhead: time.Second,
-		},
-		Retry: RetryingProducerConfig{
-			BackoffMin:               50 * time.Millisecond,
-			BackoffMax:               500 * time.Millisecond,
-			RetryThresholdMultiplier: 0.5,
-			MaxAttempts:              16,
 		},
 	}
 
@@ -79,21 +81,21 @@ func TestConfig_Validate(t *testing.T) {
 			mutate:     func(c *Config) { c.TLSEnabled = true; c.TLSConfig = nil },
 			wantErrMsg: "TLS config must be set when TLS is enabled",
 		},
-		"hedge slow multiplier below 1": {
-			mutate:     func(c *Config) { c.HedgeSlowMultiplier = 0.5 },
-			wantErrMsg: "hedge slow multiplier must be >= 1",
+		"health check slow multiplier below 1": {
+			mutate:     func(c *Config) { c.HealthCheck.SlowMultiplier = 0.5 },
+			wantErrMsg: "health check: health check slow multiplier must be >= 1",
 		},
-		"zero hedge slow multiplier": {
-			mutate:     func(c *Config) { c.HedgeSlowMultiplier = 0 },
-			wantErrMsg: "hedge slow multiplier must be >= 1",
+		"zero health check slow multiplier": {
+			mutate:     func(c *Config) { c.HealthCheck.SlowMultiplier = 0 },
+			wantErrMsg: "health check: health check slow multiplier must be >= 1",
 		},
-		"hedge max slow fraction below 0": {
-			mutate:     func(c *Config) { c.HedgeMaxSlowFraction = -0.1 },
-			wantErrMsg: "hedge max slow fraction must be between 0 and 1",
+		"health check max slow fraction below 0": {
+			mutate:     func(c *Config) { c.HealthCheck.MaxSlowFraction = -0.1 },
+			wantErrMsg: "health check: health check max slow fraction must be between 0 and 1",
 		},
-		"hedge max slow fraction above 1": {
-			mutate:     func(c *Config) { c.HedgeMaxSlowFraction = 1.1 },
-			wantErrMsg: "hedge max slow fraction must be between 0 and 1",
+		"health check max slow fraction above 1": {
+			mutate:     func(c *Config) { c.HealthCheck.MaxSlowFraction = 1.1 },
+			wantErrMsg: "health check: health check max slow fraction must be between 0 and 1",
 		},
 		"zero dial timeout is valid": {
 			mutate: func(c *Config) { c.DialTimeout = 0 },
@@ -107,8 +109,8 @@ func TestConfig_Validate(t *testing.T) {
 		"TLS disabled without TLS config is valid": {
 			mutate: func(c *Config) { c.TLSEnabled = false; c.TLSConfig = nil },
 		},
-		"hedge max slow fraction of exactly 1 is valid": {
-			mutate: func(c *Config) { c.HedgeMaxSlowFraction = 1.0 },
+		"health check max slow fraction of exactly 1 is valid": {
+			mutate: func(c *Config) { c.HealthCheck.MaxSlowFraction = 1.0 },
 		},
 	}
 	for name, tc := range tests {

@@ -14,6 +14,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 )
 
 // produceAPIVersion is the Kafka Produce API version this client emits. v11
@@ -74,10 +76,12 @@ type WarpstreamClient struct {
 	logger  log.Logger
 	metrics *metrics
 
-	pool    *AgentPool
-	tracker *CachedAgentStatsTracker
-	hedger  *Hedger
-	buffer  *ClusterRecordBuffer
+	pool           *AgentPool
+	tracker        *CachedAgentStatsTracker
+	strategy       PartitionAssignmentStrategy
+	directProducer *KafkaDirectProducer
+	hedger         *Hedger
+	buffer         *ClusterRecordBuffer
 
 	// refreshCtx is canceled by Close. It both signals the background
 	// refresh goroutine to exit and interrupts any in-flight Refresh.
@@ -110,72 +114,69 @@ func NewWarpstreamClient(cfg Config, logger log.Logger, reg prometheus.Registere
 	innerTracker := NewAverageAgentStatsTracker()
 	tracker := NewCachedAgentStatsTracker(innerTracker, cfg.ClusterStatsTTL)
 
-	directProducer := NewKafkaDirectProducer(kgoClient, cfg.DirectProducer, m)
-	retryingProducer := NewRetryingProducer(directProducer, tracker, cfg.Retry, m)
-	// Tracker observes the *outer* per-leg outcome (post-retry) so the
-	// per-agent stats reflect effective quality including retry-needing
-	// flakiness, which is what the hedger should react to.
-	trackingProducer := NewTrackingProducer(retryingProducer, tracker)
-
-	hedgerCfg := HedgerConfig{
-		SlowMultiplier:    cfg.HedgeSlowMultiplier,
-		MaxSlowFraction:   cfg.HedgeMaxSlowFraction,
-		FaultyThreshold:   cfg.HedgeFaultyThreshold,
-		MaxFaultyFraction: cfg.HedgeMaxFaultyFraction,
-		MinHedgeDelay:     cfg.HedgeMinDelay,
-	}
+	directProducer := NewKafkaDirectProducer(kgoClient, pool.TopicID, produceAPIVersion, cfg.DirectProducer, m)
+	// Tracker observes each per-attempt outcome directly. Cross-agent
+	// retry is handled by the Hedger as part of its per-call wave loop,
+	// so the agent stats here reflect per-attempt quality and the Hedger
+	// reacts to it without a layered retry mechanism dampening the signal.
+	trackingProducer := NewTrackingProducer(directProducer, tracker)
 
 	refreshCtx, refreshCancel := context.WithCancel(context.Background())
 	c := &WarpstreamClient{
-		cfg:           cfg,
-		logger:        logger,
-		metrics:       m,
-		Client:        kgoClient,
-		pool:          pool,
-		tracker:       tracker,
-		refreshCtx:    refreshCtx,
-		refreshCancel: refreshCancel,
+		cfg:            cfg,
+		logger:         logger,
+		metrics:        m,
+		Client:         kgoClient,
+		pool:           pool,
+		tracker:        tracker,
+		directProducer: directProducer,
+		refreshCtx:     refreshCtx,
+		refreshCancel:  refreshCancel,
 	}
-	strategy := NewLazyPartitionAssignmentStrategy(pool.Strategy)
-	c.hedger = NewHedger(trackingProducer, tracker, strategy, hedgerCfg, m)
-	c.buffer = NewClusterRecordBuffer(cfg.Linger, cfg.MaxBatchBytes, strategy.Primary, c.flushBatch, m)
+	// Demoter sits on top of the lazy pool strategy so refresh-driven
+	// agent-pool changes flow through transparently while the Demoter's
+	// per-agent probe-timing state persists across refreshes.
+	lazy := NewLazyPartitionAssignmentStrategy(pool.Strategy)
+	c.strategy = NewDemoter(lazy, tracker, cfg.HealthCheck, cfg.Demoter)
+	c.hedger = NewHedger(trackingProducer, tracker, c.strategy, cfg.HealthCheck, cfg.Hedger, cfg.Linger, cfg.MaxBatchBytes, m)
+	// The cluster buffer's AgentFlushFunc is the Hedger, wrapped only to
+	// bound each flush by WriteTimeout. The Hedger is otherwise shaped
+	// like a DirectProducer (same signature as KafkaDirectProducer) so it
+	// composes directly with the buffer.
+	c.buffer = NewClusterRecordBuffer(cfg.Linger, cfg.MaxBatchBytes, c.flushBatch, m)
 	c.startBackgroundRefresh()
 	return c, nil
 }
 
-// Produce buffers record and invokes promise once it has been acknowledged
-// or failed. Cancelling ctx detaches the caller from the result; the record
-// is still produced (possibly successfully) in the background.
-//
-// Records whose encoded size exceeds MaxBatchBytes are rejected synchronously
-// via promise with kerr.MessageTooLarge.
+// Produce buffers record and invokes promise once it has been
+// acknowledged or failed. Cancelling ctx detaches the caller; the record
+// is still produced in the background.
 func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
 	if recordBatchEstimateBytes(record) > c.cfg.MaxBatchBytes {
 		promise(record, errRecordTooLarge(record))
 		return
 	}
-	c.buffer.Add(ctx, []*kgo.Record{record}, func(err error) { promise(record, err) })
+	routed, err := c.routeRecord(record, perRecordDone(record, promise))
+	if err != nil {
+		promise(record, err)
+		return
+	}
+	c.buffer.Add(ctx, []routedTopicPartitionRecords{routed})
 }
 
-// ProduceSync produces records and blocks until they have been acknowledged
-// or failed. Results are in input order.
-//
-// Records whose encoded size exceeds MaxBatchBytes are rejected per-record
-// with kerr.MessageTooLarge; remaining records share the same outcome from the buffer
-// (transport errors fail the whole batch).
-//
-// Cancelling ctx detaches the caller, not the in-flight produce.
+// ProduceSync produces records and blocks until each has been
+// acknowledged or failed. Results are in input order; each record has its
+// own outcome. Cancelling ctx detaches the caller, not the in-flight produce.
 func (c *WarpstreamClient) ProduceSync(ctx context.Context, records []*kgo.Record) kgo.ProduceResults {
 	if len(records) == 0 {
 		return nil
 	}
 
+	results := make(kgo.ProduceResults, len(records))
 	var (
 		okRecords []*kgo.Record
-		// okIndices preserves input order so the single buffer outcome can
-		// be slotted back into results without resorting.
 		okIndices []int
-		results   = make(kgo.ProduceResults, len(records))
+		wg        sync.WaitGroup
 	)
 	for i, r := range records {
 		if recordBatchEstimateBytes(r) > c.cfg.MaxBatchBytes {
@@ -189,14 +190,40 @@ func (c *WarpstreamClient) ProduceSync(ctx context.Context, records []*kgo.Recor
 		return results
 	}
 
-	doneCh := make(chan error, 1)
-	c.buffer.Add(ctx, okRecords, func(err error) { doneCh <- err })
-	err := <-doneCh
-
-	for _, i := range okIndices {
-		results[i] = kgo.ProduceResult{Record: records[i], Err: err}
+	wg.Add(len(okRecords))
+	indexOf := make(map[*kgo.Record]int, len(okRecords))
+	for _, idx := range okIndices {
+		indexOf[records[idx]] = idx
 	}
+
+	routed, err := c.routeRecords(okRecords, func(groupRecords []*kgo.Record) func(*kmsg.ProduceResponse, error) {
+		return perPartitionDone(groupRecords[0].Topic, groupRecords[0].Partition, func(err error) {
+			for _, r := range groupRecords {
+				results[indexOf[r]] = kgo.ProduceResult{Record: r, Err: err}
+				wg.Done()
+			}
+		})
+	})
+	if err != nil {
+		// One record had no known candidate. Fail the whole batch
+		// uniformly: every ok record gets the same error.
+		for _, i := range okIndices {
+			results[i] = kgo.ProduceResult{Record: records[i], Err: err}
+		}
+		return results
+	}
+
+	c.buffer.Add(ctx, routed)
+	wg.Wait()
 	return results
+}
+
+// flushBatch is the cluster buffer's AgentFlushFunc: it bounds the
+// Hedger call to WriteTimeout and forwards everything else verbatim.
+func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, partitions []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+	flushCtx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
+	defer cancel()
+	return c.hedger.ProduceSync(flushCtx, nodeID, partitions)
 }
 
 // BufferedProduceBytes returns the bytes of all records awaiting ack.
@@ -216,32 +243,9 @@ func (c *WarpstreamClient) Close() {
 		c.refreshCancel()
 		c.refreshWG.Wait()
 		c.buffer.Close()
+		c.hedger.Close()
 		c.Client.Close()
 	})
-}
-
-// flushBatch is the FlushFunc the buffer calls when an agent's batch is
-// ready: build the ProduceRequest, hand it to the Hedger, report the outcome.
-func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, records []*kgo.Record, done func(error)) {
-	req, err := buildMultiTopicProduceRequest(produceAPIVersion, c.pool.TopicID, records)
-	if err != nil {
-		done(err)
-		return
-	}
-
-	// Wraps ctx with WriteTimeout so the hedger + retry layer below have a
-	// well-defined wall-clock budget anchored at flush time (not at the records'
-	// app-supplied timestamps).
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
-	defer cancel()
-
-	resp, err := c.hedger.Produce(ctx, nodeID, req)
-	if err != nil {
-		done(err)
-		return
-	}
-
-	done(parseProduceResponse(resp))
 }
 
 // startBackgroundRefresh ticks pool.Refresh and purges the tracker of removed
@@ -272,6 +276,109 @@ func (c *WarpstreamClient) startBackgroundRefresh() {
 	}()
 }
 
+// routeRecords groups records by (topic, partition), stamps each group with
+// its initial destination NodeID and mints the per-group done callback.
+// Returns an error if any record's partition has no known candidate.
+func (c *WarpstreamClient) routeRecords(records []*kgo.Record, doneFor func(groupRecords []*kgo.Record) func(*kmsg.ProduceResponse, error)) ([]routedTopicPartitionRecords, error) {
+	groups := make(map[topicPartition]*routedTopicPartitionRecords)
+	order := make([]topicPartition, 0)
+	for _, r := range records {
+		key := topicPartition{topic: r.Topic, partition: r.Partition}
+		g, ok := groups[key]
+		if !ok {
+			cands := c.strategy.Candidates(r.Topic, r.Partition, 1)
+			if len(cands) == 0 {
+				return nil, fmt.Errorf("no agent assigned for topic %q partition %d", r.Topic, r.Partition)
+			}
+			g = &routedTopicPartitionRecords{
+				topicPartitionRecords: topicPartitionRecords{
+					topic:     r.Topic,
+					partition: r.Partition,
+				},
+				nodeID:    cands[0].NodeID,
+				nodeState: cands[0].State,
+			}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.records = append(g.records, r)
+	}
+	out := make([]routedTopicPartitionRecords, 0, len(order))
+	for _, key := range order {
+		g := groups[key]
+		g.done = doneFor(g.records)
+		out = append(out, *g)
+	}
+	return out, nil
+}
+
+// routeRecord is the single-record specialisation of routeRecords: it
+// skips the per-partition map and avoids heap-allocating an intermediate
+// group. Returns an error if the record's partition has no known candidate.
+func (c *WarpstreamClient) routeRecord(record *kgo.Record, done func(*kmsg.ProduceResponse, error)) (routedTopicPartitionRecords, error) {
+	cands := c.strategy.Candidates(record.Topic, record.Partition, 1)
+	if len(cands) == 0 {
+		return routedTopicPartitionRecords{}, fmt.Errorf("no agent assigned for topic %q partition %d", record.Topic, record.Partition)
+	}
+	return routedTopicPartitionRecords{
+		topicPartitionRecords: topicPartitionRecords{
+			topic:     record.Topic,
+			partition: record.Partition,
+			records:   []*kgo.Record{record},
+		},
+		nodeID:    cands[0].NodeID,
+		nodeState: cands[0].State,
+		done:      done,
+	}, nil
+}
+
+// perPartitionDone adapts a batch-wide (resp, err) callback to a
+// per-partition outcome for one (topic, partition).
+func perPartitionDone(topic string, partition int32, user func(error)) func(*kmsg.ProduceResponse, error) {
+	return func(resp *kmsg.ProduceResponse, transportErr error) {
+		// The merged response is authoritative when present: it carries
+		// one terminal entry per partition (resolved or synthesized), so
+		// a partition that actually succeeded must report success even
+		// when transportErr says some peer partition failed.
+		if resp == nil {
+			user(transportErr)
+			return
+		}
+		err := partitionErrorFromResp(resp, topic, partition)
+		// A retriable kerr surfaced here means the Hedger exhausted its
+		// retry budget; wrap with kgo.ErrRecordTimeout to match franz-go's
+		// retry-exhausted contract while keeping the specific kerr in
+		// the chain. Direct type assertion — partitionErrorFromResp only ever
+		// returns nil or *kerr.Error.
+		if ke, _ := err.(*kerr.Error); ke != nil && ke.Retriable {
+			err = fmt.Errorf("%w: %w", kgo.ErrRecordTimeout, err)
+		}
+		user(err)
+	}
+}
+
+// perRecordDone returns a done callback that resolves the
+// outcome for a single (record, promise) pair. Same semantics as
+// perPartitionDone but avoids the extra closure that wraps promise.
+func perRecordDone(record *kgo.Record, promise func(*kgo.Record, error)) func(*kmsg.ProduceResponse, error) {
+	return func(resp *kmsg.ProduceResponse, transportErr error) {
+		if resp == nil {
+			promise(record, transportErr)
+			return
+		}
+
+		// partitionErrorFromResp only ever returns nil or *kerr.Error
+		// (from kerr.ErrorForCode), so a direct type assertion avoids
+		// the errors.As reflection.
+		err := partitionErrorFromResp(resp, record.Topic, record.Partition)
+		if ke, _ := err.(*kerr.Error); ke != nil && ke.Retriable {
+			err = fmt.Errorf("%w: %w", kgo.ErrRecordTimeout, err)
+		}
+
+		promise(record, err)
+	}
+}
+
 // newKgoClient constructs the kgo.Client used by the WarpstreamClient for
 // connection management and metadata.
 func newKgoClient(cfg Config) (*kgo.Client, error) {
@@ -299,12 +406,30 @@ func newKgoClient(cfg Config) (*kgo.Client, error) {
 		// kgo's producer, so these are no-ops in normal operation.
 		kgo.ProducerLinger(cfg.Linger),
 		kgo.ProducerBatchMaxBytes(cfg.MaxBatchBytes),
+
+		// Pin Produce to produceAPIVersion: our wire builders set
+		// req.Version explicitly, but kgo.Broker.Request overrides it
+		// to the negotiated max. Without this cap, brokers supporting
+		// v13+ would receive UUID-only requests/responses, which our
+		// per-partition error/response matching (keyed by topic name)
+		// can't decode.
+		kgo.MaxVersions(produceMaxVersions()),
 	}
 	if cfg.TLSEnabled {
 		opts = append(opts, kgo.DialTLSConfig(cfg.TLSConfig))
 	}
 	opts = append(opts, cfg.SASLOptions...)
 	return kgo.NewClient(opts...)
+}
+
+// produceMaxVersions returns a kversion.Versions snapshot identical to
+// kgo's default kversion.Stable() except Produce is capped at
+// produceAPIVersion so kgo's per-request version negotiation can't
+// promote us past the wire format we generate and parse.
+func produceMaxVersions() *kversion.Versions {
+	v := kversion.Stable()
+	v.SetMaxKeyVersion(kmsg.Produce.Int16(), produceAPIVersion)
+	return v
 }
 
 // errRecordTooLarge wraps kerr.MessageTooLarge so errors.Is matches. The

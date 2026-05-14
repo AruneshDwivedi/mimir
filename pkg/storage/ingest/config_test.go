@@ -455,7 +455,6 @@ func TestConfig_Validate(t *testing.T) {
 	}
 }
 
-
 func TestConfig_GetConsumerGroup(t *testing.T) {
 	tests := map[string]struct {
 		consumerGroup string
@@ -500,17 +499,17 @@ func TestExhaustiveSASLMechanismOptions(t *testing.T) {
 func TestKafkaConfig_ToWarpstreamClientConfig(t *testing.T) {
 	t.Run("maps warpstream-relevant fields", func(t *testing.T) {
 		cfg := KafkaConfig{
-			Backend:                          KafkaBackendWarpstream,
-			Address:                          []string{"a:9092", "b:9092"},
-			Topic:                            "ingest",
-			ClientID:                         "client-1",
-			DialTimeout:                      3 * time.Second,
-			WriteTimeout:                     7 * time.Second,
-			WarpstreamHedgeSlowMultiplier:    1.5,
-			WarpstreamHedgeMaxSlowFraction:   0.4,
-			WarpstreamHedgeFaultyThreshold:   0.06,
-			WarpstreamHedgeMaxFaultyFraction: 0.5,
-			WarpstreamHedgeMinDelay:          15 * time.Millisecond,
+			Backend:                                KafkaBackendWarpstream,
+			Address:                                []string{"a:9092", "b:9092"},
+			Topic:                                  "ingest",
+			ClientID:                               "client-1",
+			DialTimeout:                            3 * time.Second,
+			WriteTimeout:                           7 * time.Second,
+			WarpstreamHealthCheckSlowMultiplier:    1.5,
+			WarpstreamHealthCheckMaxSlowFraction:   0.4,
+			WarpstreamHealthCheckFaultyThreshold:   0.06,
+			WarpstreamHealthCheckMaxFaultyFraction: 0.5,
+			WarpstreamHedgeMinDelay:                15 * time.Millisecond,
 		}
 
 		wsCfg, err := cfg.ToWarpstreamClientConfig()
@@ -526,11 +525,11 @@ func TestKafkaConfig_ToWarpstreamClientConfig(t *testing.T) {
 		assert.Equal(t, int32(producerBatchMaxBytes), wsCfg.MaxBatchBytes)
 		assert.Equal(t, defaultMetadataRefreshInterval, wsCfg.MetadataRefreshInterval)
 		assert.Equal(t, time.Second, wsCfg.ClusterStatsTTL)
-		assert.Equal(t, 1.5, wsCfg.HedgeSlowMultiplier)
-		assert.Equal(t, 0.4, wsCfg.HedgeMaxSlowFraction)
-		assert.Equal(t, 0.06, wsCfg.HedgeFaultyThreshold)
-		assert.Equal(t, 0.5, wsCfg.HedgeMaxFaultyFraction)
-		assert.Equal(t, 15*time.Millisecond, wsCfg.HedgeMinDelay)
+		assert.Equal(t, 1.5, wsCfg.HealthCheck.SlowMultiplier)
+		assert.Equal(t, 0.4, wsCfg.HealthCheck.MaxSlowFraction)
+		assert.Equal(t, 0.06, wsCfg.HealthCheck.FaultyThreshold)
+		assert.Equal(t, 0.5, wsCfg.HealthCheck.MaxFaultyFraction)
+		assert.Equal(t, 15*time.Millisecond, wsCfg.Hedger.MinHedgeDelay)
 		assert.False(t, wsCfg.TLSEnabled)
 		assert.Nil(t, wsCfg.TLSConfig)
 	})

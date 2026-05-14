@@ -4,9 +4,6 @@ package warpstreamclient
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -16,7 +13,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
@@ -25,67 +21,6 @@ import (
 
 func TestKafkaDirectProducer_ImplementsDirectProducer(t *testing.T) {
 	var _ DirectProducer = (*KafkaDirectProducer)(nil)
-}
-
-func TestGetProduceErrClass(t *testing.T) {
-	cases := map[string]struct {
-		err  error
-		want produceErrClass
-	}{
-		"context canceled": {
-			err:  context.Canceled,
-			want: produceErrClass{reason: "canceled", retriable: false},
-		},
-		"context deadline exceeded": {
-			err:  context.DeadlineExceeded,
-			want: produceErrClass{reason: "timeout", retriable: true},
-		},
-		"wrapped context canceled": {
-			err:  fmt.Errorf("upstream: %w", context.Canceled),
-			want: produceErrClass{reason: "canceled", retriable: false},
-		},
-		"wrapped context deadline exceeded": {
-			err:  fmt.Errorf("attempt expired: %w", context.DeadlineExceeded),
-			want: produceErrClass{reason: "timeout", retriable: true},
-		},
-		"retriable kerr error (LeaderNotAvailable)": {
-			err:  kerr.LeaderNotAvailable,
-			want: produceErrClass{reason: "kafka_retriable_error", retriable: true},
-		},
-		"retriable kerr error (RequestTimedOut)": {
-			err:  kerr.RequestTimedOut,
-			want: produceErrClass{reason: "kafka_retriable_error", retriable: true},
-		},
-		"wrapped retriable kerr error": {
-			err:  fmt.Errorf("from broker: %w", kerr.NotLeaderForPartition),
-			want: produceErrClass{reason: "kafka_retriable_error", retriable: true},
-		},
-		"transport error (io.EOF)": {
-			err:  io.EOF,
-			want: produceErrClass{reason: "transport", retriable: true},
-		},
-		"non-retriable kerr error (MessageTooLarge)": {
-			err:  kerr.MessageTooLarge,
-			want: produceErrClass{reason: "kafka_non_retriable_error", retriable: false},
-		},
-		"non-retriable kerr error (TopicAuthorizationFailed)": {
-			err:  kerr.TopicAuthorizationFailed,
-			want: produceErrClass{reason: "kafka_non_retriable_error", retriable: false},
-		},
-		"wrapped non-retriable kerr error": {
-			err:  fmt.Errorf("rejected: %w", kerr.MessageTooLarge),
-			want: produceErrClass{reason: "kafka_non_retriable_error", retriable: false},
-		},
-		"unknown error": {
-			err:  errors.New("something we don't recognise"),
-			want: produceErrClass{reason: "unknown", retriable: false},
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, getProduceErrClass(tc.err))
-		})
-	}
 }
 
 func TestKafkaDirectProducer_Produce(t *testing.T) {
@@ -116,7 +51,13 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 		topicID := meta.Topics[0].TopicID
 
 		reg := prometheus.NewPedanticRegistry()
-		producer := NewKafkaDirectProducer(client, KafkaDirectProducerConfig{
+		topicIDFn := func(name string) ([16]byte, bool) {
+			if name == topicName {
+				return topicID, true
+			}
+			return [16]byte{}, false
+		}
+		producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         time.Second,
 			ProduceRequestTimeoutOverhead: time.Second,
 		}, newMetrics(reg))
@@ -128,9 +69,8 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 			Value:     []byte("test-value"),
 			Timestamp: time.Now(),
 		}}
-		req := buildProduceRequest(9, topicName, topicID, records)
 
-		resp, err := producer.Produce(context.Background(), brokerNodeID, req)
+		resp, err := producer.ProduceSync(context.Background(), brokerNodeID, partitionsForTest(records))
 		require.NoError(t, err)
 		require.NoError(t, parseProduceResponse(resp))
 
@@ -201,25 +141,28 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 			produceTimeoutOverhead = 250 * time.Millisecond
 		)
 		reg := prometheus.NewPedanticRegistry()
-		producer := NewKafkaDirectProducer(client, KafkaDirectProducerConfig{
+		topicIDFn := func(name string) ([16]byte, bool) {
+			if name == topicName {
+				return topicID, true
+			}
+			return [16]byte{}, false
+		}
+		producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         produceTimeout,
 			ProduceRequestTimeoutOverhead: produceTimeoutOverhead,
 		}, newMetrics(reg))
 
-		req := buildProduceRequest(9, topicName, topicID, []*kgo.Record{{
-			Topic: topicName, Partition: partition, Value: []byte("v"), Timestamp: time.Now(),
-		}})
-
 		startedAt := time.Now()
-		_, err = producer.Produce(context.Background(), brokerNodeID, req)
+		_, err = producer.ProduceSync(context.Background(), brokerNodeID, partitionsForTest([]*kgo.Record{{
+			Topic: topicName, Partition: partition, Value: []byte("v"), Timestamp: time.Now(),
+		}}))
 		elapsed := time.Since(startedAt)
 
 		// Verify (a) per-attempt deadline fires on the client side as
 		// context.DeadlineExceeded, and (b) it does so within the configured
 		// budget plus a small slack.
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Less(t, elapsed, produceTimeout+produceTimeoutOverhead+time.Second,
-			"per-attempt deadline must fire close to the configured budget")
+		assert.Less(t, elapsed, produceTimeout+produceTimeoutOverhead+time.Second)
 
 		holdCh()
 
@@ -243,4 +186,27 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 			produce_requests_failed_total{reason="timeout"} 1
 		`), "produce_requests_total", "produce_requests_failed_total"))
 	})
+}
+
+// partitionsForTest groups records by (topic, partition) into a slice of
+// routedTopicPartitionRecords. done is left nil because callers in this file
+// (DirectProducer-level tests) don't go through the buffer.
+func partitionsForTest(records []*kgo.Record) []topicPartitionRecords {
+	groups := make(map[topicPartition]*topicPartitionRecords)
+	var order []topicPartition
+	for _, r := range records {
+		key := topicPartition{topic: r.Topic, partition: r.Partition}
+		g, ok := groups[key]
+		if !ok {
+			g = &topicPartitionRecords{topic: r.Topic, partition: r.Partition}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.records = append(g.records, r)
+	}
+	out := make([]topicPartitionRecords, 0, len(order))
+	for _, k := range order {
+		out = append(out, *groups[k])
+	}
+	return out
 }

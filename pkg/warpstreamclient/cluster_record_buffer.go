@@ -4,27 +4,24 @@ package warpstreamclient
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
-
-// AgentResolver maps a (topic, partition) pair to a destination agent NodeID.
-// Returns ok=false when no agent is currently assigned to the partition.
-type AgentResolver func(topic string, partition int32) (nodeID int32, ok bool)
 
 // ClusterRecordBuffer is the cluster-wide entry point for buffering produce
 // records. It owns the routing and lifecycle of per-agent batches; each
 // AgentRecordBuffer owns its own state, linger timer, and flush loop.
 //
-// The split between cluster and per-agent state is deliberate. Produce
-// traffic targets many partitions but, after AgentResolver maps them,
-// lands on a much smaller set of agents — so the natural unit of batching
-// is one buffer per primary agent rather than one per partition (as
-// franz-go does). Batching per agent has two consequences that matter:
+// The buffer is strategy-free: callers hand partition-grouped work
+// pre-stamped with a destination NodeID (via routedTopicPartitionRecords) and the
+// buffer just bins them by agent. The
+// routing decision is owned upstream, where the PartitionAssignmentStrategy
+// is consulted; the buffer's job is purely batching.
+//
+// Batching per agent has two consequences that matter:
 //
 //   - One ProduceRequest can carry records for many partitions, which is
 //     the whole point of choosing a per-agent grouping for Warpstream:
@@ -46,8 +43,7 @@ type AgentResolver func(topic string, partition int32) (nodeID int32, ok bool)
 type ClusterRecordBuffer struct {
 	linger        time.Duration
 	maxBatchBytes int32
-	resolve       AgentResolver
-	flush         FlushFunc
+	flush         AgentFlushFunc
 	metrics       *metrics
 
 	// bufferedBytes is the total size in bytes of every record currently
@@ -64,100 +60,108 @@ type ClusterRecordBuffer struct {
 }
 
 // NewClusterRecordBuffer returns a buffer that lazily spawns one
-// AgentRecordBuffer per NodeID seen via resolve, all sharing flush.
-func NewClusterRecordBuffer(linger time.Duration, maxBatchBytes int32, resolve AgentResolver, flush FlushFunc, m *metrics) *ClusterRecordBuffer {
+// AgentRecordBuffer per NodeID seen via Add, all sharing flush.
+func NewClusterRecordBuffer(linger time.Duration, maxBatchBytes int32, flush AgentFlushFunc, m *metrics) *ClusterRecordBuffer {
 	return &ClusterRecordBuffer{
 		linger:        linger,
 		maxBatchBytes: maxBatchBytes,
-		resolve:       resolve,
 		flush:         flush,
 		metrics:       m,
 		agentBuffers:  make(map[int32]*AgentRecordBuffer),
 	}
 }
 
-// Add buffers records and fires done exactly once with: nil on full success,
-// the first error observed, or ctx.Err() if ctx is cancelled first.
-//
-// Cancelling ctx detaches the caller, not the produce — records still flush
-// in the background and may land on the broker after done fires with
-// ctx.Err(). Unresolved partitions and closed buffers fail synchronously
-// via done without buffering anything.
-func (c *ClusterRecordBuffer) Add(ctx context.Context, records []*kgo.Record, done func(error)) {
-	if len(records) == 0 {
-		done(nil)
+// Add buffers partition-grouped work for produce. Each entry's done fires
+// exactly once with the partition's final outcome (nil on success, an
+// error on terminal failure, or ctx.Err() if ctx is canceled before the
+// producer resolves the partition). Cancelling ctx detaches the caller
+// but does not stop the in-flight produce.
+func (c *ClusterRecordBuffer) Add(ctx context.Context, partitions []routedTopicPartitionRecords) {
+	if len(partitions) == 0 {
+		return
+	}
+	// Wrap each partition's done with two layers:
+	//   - a once-fire that delivers either the produce outcome or
+	//     ctx.Err() (whichever first) to the original done;
+	//   - an accounting hook that decrements the buffered counters on
+	//     actual flush completion regardless of whether ctx already fired.
+	// Internal re-buffering (flush handler retrying failed records)
+	// bypasses this wrap via addToBuffers — the wrap survives across
+	// re-buffer cycles because done is aliased into the retry entry, so
+	// neither user-visible firing nor accounting double-fires.
+	wrapped := make([]routedTopicPartitionRecords, len(partitions))
+	for i, p := range partitions {
+		valueBytes := p.recordValueBytes()
+		recCount := int64(len(p.records))
+		c.bufferedBytes.Add(valueBytes)
+		c.bufferedRecords.Add(recCount)
+
+		var (
+			orig = p.done
+
+			// origDoneFired gates the original done ("ctx-cancel vs flush" race).
+			origDoneFired atomic.Bool
+
+			// ourDoneFired gates the accounting decrement (flush only).
+			ourDoneFired atomic.Bool
+		)
+
+		fireOrigDone := func(resp *kmsg.ProduceResponse, err error) {
+			if origDoneFired.CompareAndSwap(false, true) {
+				orig(resp, err)
+			}
+		}
+		// AfterFunc's callback always runs in a separate goroutine and
+		// never races with the stopCtxWatch assignment below — done()
+		// can only fire via addToBuffers further down (synchronous on
+		// pre-canceled ctx) or via the flush (later still), so
+		// stopCtxWatch is already bound by the time it's read.
+		stopCtxWatch := context.AfterFunc(ctx, func() { fireOrigDone(nil, ctx.Err()) })
+
+		p.done = func(resp *kmsg.ProduceResponse, err error) {
+			if ourDoneFired.CompareAndSwap(false, true) {
+				stopCtxWatch()
+				c.bufferedBytes.Add(-valueBytes)
+				c.bufferedRecords.Add(-recCount)
+			}
+			fireOrigDone(resp, err)
+		}
+		wrapped[i] = p
+	}
+	c.addToBuffers(ctx, wrapped)
+}
+
+// addToBuffers bins partition groups by destination and dispatches them to
+// the matching per-agent buffer. Used both by Add (external entry) and by
+// the flush handler when re-buffering cascade retries.
+func (c *ClusterRecordBuffer) addToBuffers(ctx context.Context, partitions []routedTopicPartitionRecords) {
+	if len(partitions) == 0 {
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		// Pre-canceled fast path: fail without buffering or dispatching.
+		// Pre-canceled fast path: fail every partition without dispatching.
 		// Distinct from a mid-flight cancel (which still buffers and lets
 		// the batch flush in the background); this matters because the
 		// caller may otherwise observe a duplicate from a "no-op" call.
-		done(err)
+		for _, p := range partitions {
+			p.done(nil, err)
+		}
 		return
 	}
 
-	type agentDispatch struct {
-		buffer  *AgentRecordBuffer
-		records []*kgo.Record
+	byAgent := make(map[int32][]routedTopicPartitionRecords)
+	for _, p := range partitions {
+		byAgent[p.nodeID] = append(byAgent[p.nodeID], p)
 	}
-
-	var (
-		totalBytes      = int64(0)
-		totalRecords    = int64(len(records))
-		dispatchByAgent = make(map[int32]*agentDispatch)
-		pendingAgents   atomic.Int32
-	)
-
-	// Resolve every record to its destination buffer up-front. Bailing
-	// synchronously on the first failure means by the time we start
-	// dispatching every destination is known to be valid — no partial
-	// dispatch is possible. Synchronous failures bypass the completion
-	// fan-in and call done directly because no agent has been told to
-	// dispatch yet.
-	for _, r := range records {
-		nodeID, ok := c.resolve(r.Topic, r.Partition)
-		if !ok {
-			done(fmt.Errorf("no agent assigned for topic %q partition %d", r.Topic, r.Partition))
-			return
-		}
-
-		dispatch, found := dispatchByAgent[nodeID]
-		if !found {
-			buffer, err := c.agentRecordBufferFor(nodeID)
-			if err != nil {
-				done(err)
-				return
+	for nodeID, agentPartitions := range byAgent {
+		buffer, err := c.agentRecordBufferFor(nodeID)
+		if err != nil {
+			for _, p := range agentPartitions {
+				p.done(nil, err)
 			}
-			dispatch = &agentDispatch{buffer: buffer}
-			dispatchByAgent[nodeID] = dispatch
+			continue
 		}
-
-		dispatch.records = append(dispatch.records, r)
-		totalBytes += int64(len(r.Value))
-	}
-
-	// Account these records against buffered bytes / records for as
-	// long as the producer is responsible for them — from Add until the last
-	// per-agent flush has actually reported.
-	c.bufferedBytes.Add(totalBytes)
-	c.bufferedRecords.Add(totalRecords)
-	pendingAgents.Store(int32(len(dispatchByAgent)))
-
-	// Add the records to the respective per-agent buffer and keep track of
-	// completion.
-	comp := newCompletion(ctx, int32(len(dispatchByAgent)), done)
-	for _, d := range dispatchByAgent {
-		d.buffer.Add(d.records, func(err error) {
-			// If this function context is canceled, we shouldn't immediately decrease the
-			// buffered bytes / records count, but only when they've been effectively flushed
-			// or the Produce failed.
-			if pendingAgents.Add(-1) == 0 {
-				c.bufferedBytes.Add(-totalBytes)
-				c.bufferedRecords.Add(-totalRecords)
-			}
-			comp.reportResult(err)
-		})
+		buffer.Add(agentPartitions)
 	}
 }
 
