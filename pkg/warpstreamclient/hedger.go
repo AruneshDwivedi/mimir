@@ -95,6 +95,11 @@ func NewHedger(inner DirectProducer, tracker AgentStatsReader, strategy Partitio
 		metrics:  m,
 	}
 	h.hedgeBuffer = NewClusterRecordBuffer(linger, maxBatchBytes, func(ctx context.Context, nodeID int32, parts []routedTopicPartitionRecords) (*kmsg.ProduceResponse, error) {
+		// Every hedge-buffer flush is one hedge wire request (possibly
+		// covering multiple partitions). The companion primary counter is
+		// incremented in ProduceSync.
+		m.produceRequestsHedgeTotal.Inc()
+		
 		// DirectProducer takes unrouted partitions (the nodeID is specified separately), so we strip the routing.
 		return inner.ProduceSync(ctx, nodeID, unrouteTopicPartitionRecords(parts))
 	}, m)
@@ -143,6 +148,7 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 	// already moved on to the fallback path.
 	primaryCh := make(chan produceResult, 1)
 	go func() {
+		h.metrics.produceRequestsPrimaryTotal.Inc()
 		resp, err := h.inner.ProduceSync(workCtx, primaryID, partitions)
 		primaryCh <- produceResult{resp: resp, err: err}
 	}()

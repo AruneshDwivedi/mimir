@@ -86,3 +86,11 @@ Every produce attempt (primary or hedge wave) feeds latency and error data into 
 ### Wire layer: franz-go, used as a transport
 
 The bottom layer is a thin **KafkaDirectProducer** that hands a built `ProduceRequest` to `kgo.Client.Broker(id).Request(ctx, req)`. We do not use `kgo.Client.Produce` because that's where franz-go's leader-pinning lives. By dropping into the raw `Broker.Request` path we keep all of franz-go's connection pooling, TLS/SASL, and wire encoding while taking complete control of which broker each request actually goes to.
+
+## Integration tests
+
+The Warpstream client comes with a set of integration tests that attempt to simulate different scenarios. To run them:
+
+```
+WARPSTREAM_INTEGRATION=1 go test -v -run 'TestScenario.*' -count=1 -parallel=10 -tags=warpstream_integration ./pkg/warpstreamclient/integration/
+```

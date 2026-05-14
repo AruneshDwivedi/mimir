@@ -177,6 +177,8 @@ func TestHedger_ProduceSync(t *testing.T) {
 		assert.Equal(t, primaryID, producer.recordedCalls()[0].nodeID)
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeWinsTotal))
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.produceRequestsHedgeTotal))
 	})
 
 	t.Run("primary slow: hedge fires and secondary wins", func(t *testing.T) {
@@ -204,6 +206,8 @@ func TestHedger_ProduceSync(t *testing.T) {
 		}
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeWinsTotal))
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.GreaterOrEqual(t, testutil.ToFloat64(m.produceRequestsHedgeTotal), float64(1))
 	})
 
 	t.Run("primary fails with retriable error: cascade to secondary", func(t *testing.T) {
@@ -223,6 +227,8 @@ func TestHedger_ProduceSync(t *testing.T) {
 		assert.Contains(t, callIDs, secondaryID)
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeWinsTotal))
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.GreaterOrEqual(t, testutil.ToFloat64(m.produceRequestsHedgeTotal), float64(1))
 	})
 
 	t.Run("hedge timer fires and secondary wins: hedgeWinsTotal incremented", func(t *testing.T) {
@@ -245,6 +251,8 @@ func TestHedger_ProduceSync(t *testing.T) {
 		assert.Eventually(t, func() bool {
 			return testutil.ToFloat64(m.hedgeAttemptsTotal) == 1 && testutil.ToFloat64(m.hedgeWinsTotal) == 1
 		}, time.Second, 10*time.Millisecond)
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.GreaterOrEqual(t, testutil.ToFloat64(m.produceRequestsHedgeTotal), float64(1))
 	})
 
 	t.Run("hedge timer fires but primary wins the race: hedgeAttemptsTotal++ but no hedgeWinsTotal", func(t *testing.T) {
@@ -280,6 +288,8 @@ func TestHedger_ProduceSync(t *testing.T) {
 
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeWinsTotal))
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.GreaterOrEqual(t, testutil.ToFloat64(m.produceRequestsHedgeTotal), float64(1))
 	})
 
 	t.Run("hedge decision but primary wins before timer: no hedgeAttemptsTotal increment", func(t *testing.T) {
@@ -294,6 +304,8 @@ func TestHedger_ProduceSync(t *testing.T) {
 		require.NoError(t, capture.get(topic, partition).err)
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeWinsTotal))
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.produceRequestsHedgeTotal))
 	})
 
 	t.Run("per-partition fanout: each partition resolves independently", func(t *testing.T) {
@@ -359,6 +371,10 @@ func TestHedger_ProduceSync(t *testing.T) {
 		assert.ErrorIs(t, err, kerr.RequestTimedOut)
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeWinsTotal))
+		// Primary fires once; hedge never fires because there is no
+		// fallback candidate.
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.produceRequestsHedgeTotal))
 	})
 
 	t.Run("partial fallback coverage: any partition exhausting candidates stops the whole attempt", func(t *testing.T) {
@@ -498,6 +514,10 @@ func TestHedger_ProduceSync(t *testing.T) {
 		require.NoError(t, capture.get(topic, partition).err)
 		assert.Equal(t, float64(1), testutil.ToFloat64(m.hedgeAttemptsTotal))
 		assert.Equal(t, float64(0), testutil.ToFloat64(m.hedgeWinsTotal))
+		// Primary fires once; the hedge cascade has no candidates to try
+		// so no hedge wire request is issued.
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.produceRequestsPrimaryTotal))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.produceRequestsHedgeTotal))
 		callIDs := producer.recordedCallNodeIDs()
 		assert.Equal(t, []int32{primaryID}, callIDs)
 	})

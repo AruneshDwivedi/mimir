@@ -24,6 +24,9 @@ type metrics struct {
 	produceRequestsFailedTotal             *prometheus.CounterVec
 	produceRequestsRetriedTotal            *prometheus.CounterVec
 	produceRequestsAttemptsBeforeSucceeded prometheus.Histogram
+
+	produceRequestsPrimaryTotal prometheus.Counter
+	produceRequestsHedgeTotal   prometheus.Counter
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
@@ -51,6 +54,14 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		produceRequestsTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "produce_requests_total",
 			Help: "Total number of Produce requests issued to a Warpstream agent. Each retry counts as a separate request.",
+		}),
+		produceRequestsPrimaryTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name: "produce_requests_primary_total",
+			Help: "Total number of primary Produce wire requests.",
+		}),
+		produceRequestsHedgeTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name: "produce_requests_hedge_total",
+			Help: "Total number of hedging and retried Produce wire requests.",
 		}),
 		produceRequestsFailedTotal: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 			Name: "produce_requests_failed_total",
