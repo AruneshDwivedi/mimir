@@ -245,7 +245,7 @@ MIMIR_VERSION := github.com/grafana/mimir/pkg/util/version
 
 REGO_POLICIES_PATH=operations/policies
 
-GO_TAGS := netgo,stringlabels
+GO_TAGS := netgo,stringlabels,hashicorpmetrics
 GO_FLAGS := -ldflags "\
 		-X $(MIMIR_VERSION).Branch=$(GIT_BRANCH) \
 		-X $(MIMIR_VERSION).Revision=$(GIT_REVISION) \
