@@ -326,8 +326,13 @@ func (mt *managerTrackers[CT, IT]) purge(now, deadline time.Time, limits *valida
 		// This user doesn't have data anymore, remove it.
 		if cardinality == 0 {
 			mt.Lock()
-			delete(mt.composite, userID)
-			delete(mt.individual, userID)
+			// Only delete if the composite is still the same one we purged.
+			// A concurrent rebuild could have replaced it with a newer composite
+			// that has valid data.
+			if any(mt.composite[userID]) == any(composite) {
+				delete(mt.composite, userID)
+				delete(mt.individual, userID)
+			}
 			mt.Unlock()
 		}
 	}
