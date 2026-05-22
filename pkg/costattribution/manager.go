@@ -149,10 +149,11 @@ func (m *Manager) iteration(_ context.Context) error {
 }
 
 func sortLabels(labels costattributionmodel.Labels) costattributionmodel.Labels {
-	slices.SortFunc(labels, func(a, b costattributionmodel.Label) int {
+	sorted := slices.Clone(labels)
+	slices.SortFunc(sorted, func(a, b costattributionmodel.Label) int {
 		return strings.Compare(a.Input, b.Input)
 	})
-	return labels
+	return sorted
 }
 
 func (m *Manager) ActiveSeriesTracker(userID string) *ActiveSeriesTracker {

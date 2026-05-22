@@ -725,6 +725,9 @@ func (l *Limits) Validate() error {
 	if len(l.CostAttributionLabelsStructured) > 0 && len(l.CostAttributionBaseTrackers) > 0 {
 		return fmt.Errorf("cost_attribution_labels_structured and cost_attribution_trackers are mutually exclusive; use cost_attribution_trackers only")
 	}
+	if err := l.CostAttributionLabelsStructured.Validate(); err != nil {
+		return err
+	}
 	if err := l.CostAttributionBaseTrackers.Validate(); err != nil {
 		return err
 	}
