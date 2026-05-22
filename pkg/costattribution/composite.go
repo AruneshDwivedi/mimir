@@ -108,7 +108,15 @@ func (c *ActiveSeriesTracker) Equals(other *ActiveSeriesTracker) bool {
 	if c == nil || other == nil {
 		return c == other
 	}
-	return c.configHash == other.configHash
+	if len(c.trackers) != len(other.trackers) {
+		return false
+	}
+	for i, t := range c.trackers {
+		if t != other.trackers[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // NewActiveSeriesTrackerForTests creates an ActiveSeriesTracker with a single tracker.

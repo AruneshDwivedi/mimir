@@ -271,6 +271,7 @@ func (mt *managerTrackers[CT, IT]) rebuild(userID string, limits *validation.Ove
 	}
 
 	// Add the missing ones.
+	creationFailed := false
 	for name, cfg := range configs {
 		cfgLabels := sortLabels(cfg.labels)
 		if existing, ok := individualUserTrackers[name]; ok {
@@ -284,6 +285,7 @@ func (mt *managerTrackers[CT, IT]) rebuild(userID string, limits *validation.Ove
 			mt.creationErrors.With(prometheus.Labels{"user": userID, "tracker_name": name}).Inc()
 			level.Warn(logger).Log("msg", "error creating cost attribution tracker, skipping it", "user", userID, "tracker_name", name, "error", err)
 			delete(individualUserTrackers, name)
+			creationFailed = true
 			continue
 		}
 		individualUserTrackers[name] = tracker
@@ -291,7 +293,13 @@ func (mt *managerTrackers[CT, IT]) rebuild(userID string, limits *validation.Ove
 
 	trackers := slices.Collect(maps.Values(individualUserTrackers))
 	slices.SortFunc(trackers, func(a, b IT) int { return strings.Compare(a.trackerName(), b.trackerName()) })
-	composite := mt.newComposite(trackers, configHash)
+
+	// If any tracker failed to create, use a sentinel hash (0) to force retry on next get().
+	storedHash := configHash
+	if creationFailed {
+		storedHash = 0
+	}
+	composite := mt.newComposite(trackers, storedHash)
 	mt.composite[userID] = composite
 	return composite, true
 }
