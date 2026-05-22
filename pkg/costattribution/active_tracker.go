@@ -297,6 +297,7 @@ func (at *activeSeriesTracker) purge(now, deadline time.Time) int {
 	at.observedMtx.RLock()
 	tryRecoverFromOverflow := !at.overflowSince.IsZero() && at.overflowSince.Add(at.cooldownDuration).Before(deadline)
 	cardinality := len(at.observed)
+	stillInOverflow := !at.overflowSince.IsZero() && !tryRecoverFromOverflow
 	at.observedMtx.RUnlock()
 
 	if tryRecoverFromOverflow {
@@ -307,13 +308,20 @@ func (at *activeSeriesTracker) purge(now, deadline time.Time) int {
 			at.overflowSince = time.Time{}
 			at.overflowCounter = counters{}
 			cardinality = 0
+			stillInOverflow = false
 		} else {
 			// Extend the overflow period since we are still above the max cardinality after cleanup.
 			at.overflowSince = now
+			stillInOverflow = true
 		}
 		at.observedMtx.Unlock()
 	}
 
+	// If tracker is still in overflow mode, return at least 1 to prevent
+	// premature removal since overflowCounter may still hold data.
+	if stillInOverflow && cardinality == 0 {
+		return 1
+	}
 	return cardinality
 }
 

@@ -312,6 +312,7 @@ func (st *sampleTracker) purge(now, deadline time.Time) int {
 	}
 	tryRecoverFromOverflow := !st.overflowSince.IsZero() && st.overflowSince.Add(st.cooldownDuration).Before(deadline)
 	cardinality := len(st.observed) - len(expired)
+	stillInOverflow := !st.overflowSince.IsZero() && !tryRecoverFromOverflow
 	st.observedMtx.RUnlock()
 
 	if len(expired) > 0 || tryRecoverFromOverflow {
@@ -326,14 +327,21 @@ func (st *sampleTracker) purge(now, deadline time.Time) int {
 				st.overflowSince = time.Time{}
 				st.overflowCounter = observation{}
 				cardinality = 0
+				stillInOverflow = false
 			} else {
 				// Extend the overflow period since we are still above the max cardinality after cleanup.
 				st.overflowSince = now
+				stillInOverflow = true
 			}
 		}
 		st.observedMtx.Unlock()
 	}
 
+	// If tracker is still in overflow mode, return at least 1 to prevent
+	// premature removal since overflowCounter may still hold data.
+	if stillInOverflow && cardinality == 0 {
+		return 1
+	}
 	return cardinality
 }
 
