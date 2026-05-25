@@ -328,7 +328,9 @@ func (st *sampleTracker) purge(now, deadline time.Time) int {
 				cardinality = 0
 			} else {
 				// Extend the overflow period since we are still above the max cardinality after cleanup.
-				st.overflowSince = now
+				// Use deadline (not now) to preserve original semantics: the next recovery attempt
+				// will happen after cooldownDuration from the deadline, not from now.
+				st.overflowSince = deadline
 			}
 		}
 		st.observedMtx.Unlock()
