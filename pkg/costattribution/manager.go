@@ -60,7 +60,7 @@ type compositeTracker[IT individualTracker] interface {
 	getConfigHash() uint64
 
 	collectCostAttribution(out chan<- prometheus.Metric)
-	purge(now, deadline time.Time) int
+	purge(now, deadline time.Time) (cardinality int, anyRecoveredFromOverflow bool)
 }
 
 type individualTracker interface {
@@ -68,7 +68,7 @@ type individualTracker interface {
 	config() (labels costattributionmodel.Labels, maxCardinality int, cooldown time.Duration)
 	cardinality() (cardinality int, overflown bool)
 	collectCostAttribution(out chan<- prometheus.Metric)
-	purge(now, deadline time.Time) int
+	purge(now, deadline time.Time) (cardinality int, recoveredFromOverflow bool)
 }
 
 func NewManager(cleanupInterval, inactiveTimeout time.Duration, logger log.Logger, limits *validation.Overrides, reg, costAttributionReg prometheus.Registerer) (*Manager, error) {
@@ -322,7 +322,7 @@ func (mt *managerTrackers[CT, IT]) purge(now, deadline time.Time, limits *valida
 			continue
 		}
 
-		cardinality := composite.purge(now, deadline)
+		cardinality, anyRecoveredFromOverflow := composite.purge(now, deadline)
 		if cardinality == 0 {
 			mt.Lock()
 			// If CT==SampleTracker, then it's safe to just remove the tracker here:
@@ -334,6 +334,15 @@ func (mt *managerTrackers[CT, IT]) purge(now, deadline time.Time, limits *valida
 			// was re-created and will re-track all series.
 			delete(mt.composite, userID)
 			delete(mt.individual, userID)
+			mt.Unlock()
+		} else if anyRecoveredFromOverflow {
+			// If any inner tracker recovered from overflow, we need to delete the composite
+			// (but keep individual trackers) to force a rebuild. This ensures that the ingester
+			// sees a new composite pointer, triggering re-tracking of series for the recovered tracker.
+			// The decrement-then-increment logic in active series reload handles the other trackers
+			// correctly by canceling out their counts.
+			mt.Lock()
+			delete(mt.composite, userID)
 			mt.Unlock()
 		}
 	}

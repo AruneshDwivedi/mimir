@@ -572,8 +572,13 @@ func (s *seriesStripe) reloadConfig(asm *asmodel.Matchers, cat *costattribution.
 			s.refs[ref] = entry
 		}
 	}
-	incrementCatIfChanged := func(lbls labels.Labels, entry seriesEntry) {
+	retrackCatIfChanged := func(lbls labels.Labels, entry seriesEntry) {
 		if catChanged {
+			// Decrement from the old tracker first, then increment to the new one.
+			// For inner trackers that are reused (same pointer), these operations cancel out.
+			// For new trackers, only the increment happens (correct behavior).
+			// For trackers that recovered from overflow, decrement is a no-op (safe).
+			s.cat.Decrement(lbls, entry.numNativeHistogramBuckets)
 			cat.Increment(lbls, time.Unix(0, entry.nanos.Load()), entry.numNativeHistogramBuckets)
 		}
 	}
@@ -583,7 +588,7 @@ func (s *seriesStripe) reloadConfig(asm *asmodel.Matchers, cat *costattribution.
 		for ref, entry := range s.refs {
 			if c, ok := resolved[ref]; ok {
 				updateEntryIfMatchersChanged(ref, entry, func() asmodel.PreAllocDynamicSlice { return c.matches })
-				incrementCatIfChanged(c.labels, entry)
+				retrackCatIfChanged(c.labels, entry)
 				continue
 			}
 
@@ -594,12 +599,11 @@ func (s *seriesStripe) reloadConfig(asm *asmodel.Matchers, cat *costattribution.
 				// If we failed to lookup the series (which shouldn't happen as we're notified of deletions),
 				// we still need to update the entry.matches to make sure it has a coherent size with the matchers we're setting.
 				updateEntryIfMatchersChanged(ref, entry, func() asmodel.PreAllocDynamicSlice { return asm.Matches(labels.EmptyLabels()) })
-				// We do not increment CAT here, because it shouldn't happen, and because nobody would decrement it later.
-				// Or we could do it, if you want to, anyway, this should not happen, why am I even spending my energy writing this comment?
+				// We do not retrack CAT here, because it shouldn't happen, and because nobody would decrement it later.
 				continue
 			}
 			lbls := buf.Labels()
-			incrementCatIfChanged(lbls, entry)
+			retrackCatIfChanged(lbls, entry)
 			updateEntryIfMatchersChanged(ref, entry, func() asmodel.PreAllocDynamicSlice { return asm.Matches(lbls) })
 		}
 	}

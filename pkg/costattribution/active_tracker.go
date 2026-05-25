@@ -47,6 +47,11 @@ type activeSeriesTracker struct {
 	overflowSince time.Time
 
 	overflowCounter counters
+
+	// recoveredFromOverflow is set when the tracker recovers from overflow.
+	// It indicates that Decrement calls should silently ignore missing series
+	// because those counts were lost during overflow recovery.
+	recoveredFromOverflow bool
 }
 
 func newActiveSeriesTracker(userID, trackerName string, trackedLabels costattributionmodel.Labels, limit int, cooldownDuration time.Duration, logger log.Logger) (*activeSeriesTracker, error) {
@@ -231,6 +236,12 @@ func (at *activeSeriesTracker) Decrement(lbls labels.Labels, nativeHistogramBuck
 		}
 		return
 	}
+	// If the tracker has recovered from overflow, the observed map was cleared.
+	// Decrement calls for series that existed before recovery should be ignored
+	// because those counts were lost during recovery.
+	if at.recoveredFromOverflow {
+		return
+	}
 	panic(fmt.Errorf("decrementing non-existent active series: labels=%v, cost attribution keys: %v, the current observation map length: %d, the current cost attribution key: %s", lbls, at.labels, len(at.observed), buf.String()))
 }
 
@@ -293,7 +304,7 @@ func (at *activeSeriesTracker) fillKeyFromLabels(lbls labels.Labels, buf *bytes.
 	}
 }
 
-func (at *activeSeriesTracker) purge(now, deadline time.Time) int {
+func (at *activeSeriesTracker) purge(now, deadline time.Time) (int, bool) {
 	at.observedMtx.RLock()
 	tryRecoverFromOverflow := !at.overflowSince.IsZero() && at.overflowSince.Add(at.cooldownDuration).Before(deadline)
 	cardinality := len(at.observed)
@@ -306,15 +317,16 @@ func (at *activeSeriesTracker) purge(now, deadline time.Time) int {
 			at.observed = make(map[string]*counters)
 			at.overflowSince = time.Time{}
 			at.overflowCounter = counters{}
-			cardinality = 0
-		} else {
-			// Extend the overflow period since we are still above the max cardinality after cleanup.
-			at.overflowSince = now
+			at.recoveredFromOverflow = true
+			at.observedMtx.Unlock()
+			return 0, true
 		}
+		// Extend the overflow period since we are still above the max cardinality after cleanup.
+		at.overflowSince = now
 		at.observedMtx.Unlock()
 	}
 
-	return cardinality
+	return cardinality, false
 }
 
 func (at *activeSeriesTracker) cardinality() (cardinality int, overflown bool) {

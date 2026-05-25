@@ -26,10 +26,13 @@ func (c *SampleTracker) getTrackers() []*sampleTracker { return c.trackers }
 func (c *SampleTracker) getConfigHash() uint64 { return c.configHash }
 
 // nolint:unused
-func (c *SampleTracker) purge(now, deadline time.Time) int {
+func (c *SampleTracker) purge(now, deadline time.Time) (int, bool) {
 	cardinality := 0
-	c.each(func(t *sampleTracker) { cardinality += t.purge(now, deadline) })
-	return cardinality
+	c.each(func(t *sampleTracker) {
+		card, _ := t.purge(now, deadline)
+		cardinality += card
+	})
+	return cardinality, false
 }
 
 // nolint:unused
@@ -71,10 +74,15 @@ func (c *ActiveSeriesTracker) getTrackers() []*activeSeriesTracker { return c.tr
 func (c *ActiveSeriesTracker) getConfigHash() uint64 { return c.configHash }
 
 // nolint:unused
-func (c *ActiveSeriesTracker) purge(now, deadline time.Time) int {
+func (c *ActiveSeriesTracker) purge(now, deadline time.Time) (int, bool) {
 	cardinality := 0
-	c.each(func(t *activeSeriesTracker) { cardinality += t.purge(now, deadline) })
-	return cardinality
+	anyRecovered := false
+	c.each(func(t *activeSeriesTracker) {
+		card, recovered := t.purge(now, deadline)
+		cardinality += card
+		anyRecovered = anyRecovered || recovered
+	})
+	return cardinality, anyRecovered
 }
 
 // nolint:unused

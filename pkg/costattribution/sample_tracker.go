@@ -301,7 +301,7 @@ func (st *sampleTracker) updateObservations(key string, ts time.Time, receivedSa
 	}
 }
 
-func (st *sampleTracker) purge(now, deadline time.Time) int {
+func (st *sampleTracker) purge(now, deadline time.Time) (int, bool) {
 	// First we check the inactive observations and collect them for cleanup, if applies.
 	var expired []string
 	st.observedMtx.RLock()
@@ -334,7 +334,7 @@ func (st *sampleTracker) purge(now, deadline time.Time) int {
 		st.observedMtx.Unlock()
 	}
 
-	return cardinality
+	return cardinality, false
 }
 
 func (st *sampleTracker) cardinality() (cardinality int, overflown bool) {
