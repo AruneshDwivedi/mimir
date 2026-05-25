@@ -307,9 +307,6 @@ func (at *activeSeriesTracker) purge(now, deadline time.Time) int {
 			at.overflowSince = time.Time{}
 			at.overflowCounter = counters{}
 			cardinality = 0
-		} else {
-			// Extend the overflow period since we are still above the max cardinality after cleanup.
-			at.overflowSince = now
 		}
 		at.observedMtx.Unlock()
 	}
