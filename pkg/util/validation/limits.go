@@ -753,7 +753,7 @@ func (l *Limits) ComputeCostAttributionConfigHash() uint64 {
 }
 
 func (l *Limits) computeCostAttributionConfigHash() uint64 {
-	if len(l.CostAttributionBaseTrackers) == 0 && len(l.AdditionalCostAttributionTrackers) == 0 {
+	if len(l.CostAttributionBaseTrackers) == 0 && len(l.AdditionalCostAttributionTrackers) == 0 && len(l.CostAttributionLabelsStructured) == 0 {
 		return 0
 	}
 	h := fnv.New64a()
@@ -762,6 +762,7 @@ func (l *Limits) computeCostAttributionConfigHash() uint64 {
 	_ = e.Encode(l.MaxCostAttributionCardinality)
 	_ = e.Encode(l.CostAttributionCooldown)
 	_ = e.Encode(l.AdditionalCostAttributionTrackers)
+	_ = e.Encode(l.CostAttributionLabelsStructured)
 	return h.Sum64()
 }
 
@@ -1257,7 +1258,8 @@ func (o *Overrides) CostAttributionConfig(userID string) CostAttributionConfig {
 // The second argument indicates whether the user has any cost attribution trackers configured.
 func (o *Overrides) CostAttributionConfigHash(userID string) (uint64, bool) {
 	user := o.getOverridesForUser(userID)
-	return user.costAttributionConfigHash, len(user.CostAttributionBaseTrackers)+len(user.AdditionalCostAttributionTrackers) > 0
+	has := len(user.CostAttributionBaseTrackers)+len(user.AdditionalCostAttributionTrackers) > 0 || len(user.CostAttributionLabelsStructured) > 0
+	return user.costAttributionConfigHash, has
 }
 
 // IngestionTenantShardSize returns the ingesters shard size for a given user.

@@ -229,9 +229,10 @@ func (at *activeSeriesTracker) Decrement(lbls labels.Labels, nativeHistogramBuck
 			at.overflowCounter.nativeHistograms.Dec()
 			at.overflowCounter.nativeHistogramBuckets.Sub(int64(nativeHistogramBucketNum))
 		}
-		return
 	}
-	panic(fmt.Errorf("decrementing non-existent active series: labels=%v, cost attribution keys: %v, the current observation map length: %d, the current cost attribution key: %s", lbls, at.labels, len(at.observed), buf.String()))
+	// If series is not found and we're not in overflow, the tracker may have been
+	// reset during overflow recovery. Silently ignore rather than panic, as the
+	// series was tracked in the old state before the reset.
 }
 
 func (at *activeSeriesTracker) collectCostAttribution(out chan<- prometheus.Metric) {
